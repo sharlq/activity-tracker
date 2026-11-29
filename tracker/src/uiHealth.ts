@@ -26,6 +26,8 @@ export interface HealthView {
   /** Calories and protein for each of the 7 days up to that day, oldest first. */
   week: { day: string; calories: number; protein: number; items: number }[];
   recent: Omit<FoodEntry, 'id' | 'day' | 'at'>[];
+  /** Calories the band says you burned each of those 7 days (null where it has none), oldest first. */
+  burned: { day: string; total: number | null; active: number | null }[];
 }
 
 function day(value: unknown): string {
@@ -107,6 +109,14 @@ export function buildHealth(journal: Journal, date: string): HealthView {
       return logged.get(key) ?? { day: key, calories: 0, protein: 0, items: 0 };
     }),
     recent: journal.recentFoods(),
+    burned: (() => {
+      const days = new Map(journal.wearable.days(weekFrom, date).map((d) => [d.day, d]));
+      return Array.from({ length: 7 }, (_, i) => {
+        const key = addDays(weekFrom, i);
+        const d = days.get(key);
+        return { day: key, total: d?.totalKcal ?? null, active: d?.activeKcal ?? null };
+      });
+    })(),
   };
 }
 

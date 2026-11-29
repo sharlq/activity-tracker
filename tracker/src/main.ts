@@ -27,6 +27,11 @@ const USAGE = `رقيب (Raqib), your activity tracker. Usage:
   raqib backup                        Copy the database now (one is also made each day)
   raqib token                         Show the API port and token for the extensions
   raqib gym-sync [--replace-plan]     Send the plan and workouts to the gym app now (also done at start)
+  raqib fitbit [status]               The Fitbit band: connected or not, last sync, today's numbers
+  raqib fitbit connect                Sign in to Google Health in the browser (once; again if it runs out)
+  raqib fitbit sync [--days 14]       Bring in the band's data now (also every half hour)
+  raqib fitbit max 192|band          Your max heart rate, for zones 1–5 (band: the band's, from your age)
+  raqib fitbit disconnect             Forget the sign-in
   raqib claude [--date YYYY-MM-DD]    Show Claude Code sessions for a day (default today)
   raqib demo [--reset] [--tabs a,b]   Open a made-up demo profile to film or share (your data stays hidden)
 
@@ -84,6 +89,7 @@ async function run(): Promise<number> {
     screens: win32Screens,
     backups: true,
     gymSync: true,
+    fitbitSync: true,
   });
   for (const signal of ['SIGINT', 'SIGTERM', 'SIGBREAK', 'SIGHUP'] as const) {
     process.on(signal, () => shutdown(`Received ${signal}`));
@@ -264,6 +270,8 @@ async function main(): Promise<number> {
       return token();
     case 'gym-sync':
       return gymSync(args);
+    case 'fitbit':
+      return (await import('./fitbitCli.ts')).fitbit(args, openStore);
     case 'claude':
       return claude(args);
     case 'demo':

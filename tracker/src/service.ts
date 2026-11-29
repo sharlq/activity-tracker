@@ -15,6 +15,7 @@ import { rememberVisibleTabs, screenSources } from './screens.ts';
 import { createApi, listen } from './api.ts';
 import { backupFolder, backUp } from './backup.ts';
 import { gymSyncer } from './gymSync.ts';
+import { FITBIT_SYNC_EVERY_MS, fitbitSyncer } from './googleHealth.ts';
 import type { BrowserTab } from './browser.ts';
 import { domainOf, rememberTab } from './browser.ts';
 import type { Config } from './config.ts';
@@ -158,6 +159,8 @@ export interface ServiceOptions {
   backups?: boolean;
   /** Sends the plan and workouts to the gym app at start and when the window opens (gymSync.ts). Off unless asked for. */
   gymSync?: boolean;
+  /** Brings in the band's data from Google Health every half hour and when the window opens (googleHealth.ts). Off unless asked for. */
+  fitbitSync?: boolean;
 }
 
 export function dbPath(): string {
@@ -439,6 +442,9 @@ export function startService(
     }
   };
 
+  // The band's data, every half hour (quietly nothing until it's set up).
+  const syncFitbit = options.fitbitSync === true ? fitbitSyncer(dbPath(), dataDir(), logger) : null;
+
   // One copy of the database a day, taken on the first tick of the day.
   let backedUpDay: string | null = null;
   let backingUp = false;
@@ -497,6 +503,7 @@ export function startService(
       timed('recording other screens', () => recordScreens(at, !locked && until === null));
       timed('reminders and pages', () => plan(at, locked, lastInputAt, gapMs !== null, until !== null));
       backUpDaily(at);
+      syncFitbit?.('every half hour', FITBIT_SYNC_EVERY_MS);
 
       if (stallMs !== undefined) {
         const cause = slowest && at - slowest.at < stallMs + 10_000 ? `; slowest recent work: ${slowest.what} (${slowest.ms}ms)` : '';
@@ -545,6 +552,7 @@ export function startService(
       config,
       logger,
       token: options.apiToken,
+      ...(syncFitbit ? { syncFitbit } : {}),
       testReminder: (reminder) => show(reminderToast(reminder, Date.now(), Date.now()), 'reminder'),
       testEvening: () => sendEvening(Date.now()),
       testProjectReminder: async () => {
@@ -558,7 +566,10 @@ export function startService(
     const syncGym = options.gymSync === true ? gymSyncer(dbPath(), dataDir(), logger) : null;
     syncGym?.('start');
     const uiAndSync: typeof ui = (request, response, port) => {
-      if (syncGym && request.method === 'GET' && request.url?.split('?')[0] === '/v1/ui/status') syncGym('window opened');
+      if (request.method === 'GET' && request.url?.split('?')[0] === '/v1/ui/status') {
+        syncGym?.('window opened');
+        syncFitbit?.('window opened');
+      }
       return ui(request, response, port);
     };
     forPhone = uiAndSync;

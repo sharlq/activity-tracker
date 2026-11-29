@@ -58,6 +58,11 @@ export function healthText(v: HealthView): string {
   const out = [`Health for ${v.day}`, '', `Eaten: ${ofTarget(v.totals.calories, v.targets.calories, kcal)} · protein ${ofTarget(v.totals.protein, v.targets.protein, g)} · carbs ${g(v.totals.carbs)} · fat ${g(v.totals.fat)}`];
   const byMeal = [...v.foods].sort((a, b) => MEALS.indexOf(a.meal) - MEALS.indexOf(b.meal));
   out.push(byMeal.length ? byMeal.map(foodLine).join('\n') : '  Nothing logged.');
+  const burned = v.burned.find((b) => b.day === v.day);
+  if (burned?.total) {
+    const gap = burned.total - v.totals.calories;
+    out.push(`Burned (band): ${kcal(burned.total)}${burned.active !== null ? ` (${kcal(burned.active)} active)` : ''} · ${kcal(Math.abs(gap))} ${gap >= 0 ? 'more' : 'less'} than eaten`);
+  }
 
   const latest = v.weights.at(-1);
   out.push('');

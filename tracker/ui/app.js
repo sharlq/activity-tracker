@@ -89,6 +89,8 @@ const ICONS = {
   shield: '<path d="M12 3.5l7 2.6v5.6c0 4.4-3 7.4-7 8.8-4-1.4-7-4.4-7-8.8V6.1z"/><path d="M9 12l2.2 2.2L15.2 10"/>',
   pill: '<path d="M10.6 4.6a4.9 4.9 0 0 1 6.9 6.9l-6 6a4.9 4.9 0 0 1-6.9-6.9z"/><path d="M7.6 7.6l8.8 8.8"/>',
   drop: '<path d="M12 3.5s6 6.3 6 10.5a6 6 0 0 1-12 0c0-4.2 6-10.5 6-10.5z"/>',
+  shower: '<path d="M5.5 20.5V8a4.5 4.5 0 0 1 9 0M10.5 8h8l-1 3h-6z"/><path d="M12 14.5v1M15 14.5v1M18 14.5v1M13.5 18v1M16.5 18v1"/>',
+  towel: '<rect x="5.5" y="4.5" width="13" height="15" rx="2"/><path d="M5.5 8.5h13M9 13h6M9 16h6"/>',
   arrowin: '<path d="M4.5 12h11M11.5 7.5l4.5 4.5-4.5 4.5M19.5 4.5v15"/>',
   sleep: '<path d="M18 14.8A7 7 0 1 1 9.2 6a5.6 5.6 0 0 0 8.8 8.8z"/><path d="M15 4h3.5L15 7.5h3.5"/>',
   bed: '<path d="M3.5 18.5v-11M3.5 15.5h17v3M20.5 15.5v-3a2.5 2.5 0 0 0-2.5-2.5h-8v5.5"/><circle cx="7" cy="12" r="1.8"/>',
@@ -167,7 +169,7 @@ const swatch = (category) => h('i', { class: `dot${COLORS[category] ? '' : ' log
 
 /** Quick answers for a gap: the label to log, the category it goes under, and its icon. */
 const QUICK = [
-  ['Sleep', 'sleep', 'sleep'], ['In bed', 'in bed', 'bed'], ['Sleep routine', 'sleep routine', 'routine'], ['Pre shower', 'pre shower', 'drop'], ['Meal', 'meal', 'meal'], ['Out / errands', 'errand', 'errand'], ['Exercise', 'exercise', 'exercise'], ['Commute', 'commute', 'commute'],
+  ['Sleep', 'sleep', 'sleep'], ['In bed', 'in bed', 'bed'], ['Sleep routine', 'sleep routine', 'routine'], ['Pre shower', 'pre shower', 'drop'], ['Shower', 'shower', 'shower'], ['Post shower', 'post shower', 'towel'], ['Meal', 'meal', 'meal'], ['Out / errands', 'errand', 'errand'], ['Exercise', 'exercise', 'exercise'], ['Commute', 'commute', 'commute'],
   ['With people', 'social', 'social'], ['Prayer', 'prayer', 'prayer'], ['Rest', 'rest', 'rest'], ['Entertainment', 'entertainment', 'music'], ['Chores', 'chores', 'chores'], ['On my phone', 'social media', 'phone'],
 ];
 
@@ -3216,7 +3218,16 @@ function healthStats(v, key) {
     stat('Protein', grams(v.totals.protein), targetSub(v.totals.protein, v.targets.protein, grams)),
     stat('Carbs · fat', v.foods.some((f) => f.carbs !== null || f.fat !== null) ? `${Math.round(v.totals.carbs)} · ${Math.round(v.totals.fat)} g` : '—', v.foods.length ? `${v.foods.length} thing${v.foods.length === 1 ? '' : 's'} logged` : 'nothing logged yet'),
     stat('Weight', latest ? kg(latest.weight) : '—', weightSub),
+    burnedStat(v),
   );
+}
+
+/** What the band says you burned that day, against what you ate; nothing when it has no number. */
+function burnedStat(v) {
+  const b = (v.burned ?? []).find((d) => d.day === v.day);
+  if (!b || b.total === null) return null;
+  const gap = b.total - v.totals.calories;
+  return stat('Burned', kcal(b.total), [b.active !== null ? `${kcal(b.active)} active · ` : '', v.foods.length ? `${kcal(Math.abs(gap))} ${gap >= 0 ? 'more than eaten' : 'over what you burned'}` : 'from the band']);
 }
 
 function foodCard(v, key) {
@@ -3604,6 +3615,7 @@ function workoutCard(w, v) {
       h('button', { class: 'btn ghost sm danger', onclick: del }, 'Delete'),
     ),
     w.note ? h('p', { class: 'hint', dir: 'auto', style: { marginBottom: '8px' } }, w.note) : null,
+    v.hearts?.[w.id] ? heartLine(v.hearts[w.id]) : null,
     exercises,
     h('div', { class: 'add-row workout-add' }, exercise, spec, h('button', { class: 'btn primary', onclick: addSets }, 'Add sets')),
     h('p', { class: 'hint', style: { marginTop: '6px' } }, '3x8@60 is 3 sets of 8 at 60 kg. Also 8/8/6@60, 3x10 (bodyweight), 3x30s, 5km.'),
@@ -3794,7 +3806,7 @@ function exerciseViewTabs() {
   return h(
     'div',
     { class: 'seg', role: 'tablist', 'aria-label': 'Exercise view', style: { marginBottom: '16px' } },
-    [['today', "Today's workout"], ['plan', 'Plan'], ['plans', 'All plans'], ['progress', 'Progress'], ['strength', 'Strength'], ['log', 'Log']].map(([t, name]) =>
+    [['today', "Today's workout"], ['plan', 'Plan'], ['plans', 'All plans'], ['progress', 'Progress'], ['strength', 'Strength'], ['heart', 'Heart & calories'], ['log', 'Log']].map(([t, name]) =>
       h('button', {
         type: 'button',
         role: 'tab',
@@ -4502,6 +4514,251 @@ function exerciseEditCard(v) {
   );
 }
 
+// ------------------------------------------------------------------ heart and calories
+// From the Fitbit band through Google Health (googleHealth.ts, uiHeart.ts): time in heart-rate
+// zones 1–5 (a share of your max heart rate, heartZones.ts), calories burned, sessions and sleep.
+
+const ZONE_NAMES = ['Very light', 'Light', 'Moderate', 'Hard', 'Maximum'];
+const minText = (s) => `${Math.round(s / 60)} min`;
+const zoneTotal = (z) => (z ? z.reduce((a, b) => a + b, 0) : 0);
+/** "Zone 3: 133–151 bpm", when there's a max heart rate to work it out from. */
+const zoneTitle = (i, max) => {
+  const b = max?.zones?.[i];
+  return `Zone ${i + 1}, ${ZONE_NAMES[i].toLowerCase()}${b ? `: ${b.min}–${b.max} bpm` : ''}`;
+};
+
+function zoneBar(z, max) {
+  const label = z.map((s, i) => `Zone ${i + 1} ${minText(s)}`).join(', ');
+  return h(
+    'div',
+    { class: 'zone-bar', role: 'img', 'aria-label': `Time in heart-rate zones: ${label}`, title: label },
+    zoneTotal(z) ? z.map((s, i) => (s > 0 ? h('i', { class: `zone-${i + 1}`, style: { flex: `${s} 0 0` }, title: `${zoneTitle(i, max)} · ${minText(s)}` }) : null)) : null,
+  );
+}
+
+function zoneKey(z, max) {
+  return h(
+    'div',
+    { class: 'zone-key' },
+    z.map((s, i) => h('span', { title: zoneTitle(i, max) }, h('i', { class: `zone-${i + 1}` }), `Z${i + 1} `, h('b', {}, minText(s)))),
+  );
+}
+
+/** A workout's heart rate, zones and calories, under its name on the workout card. */
+function heartLine(s) {
+  const bits = [s.kcal !== null ? `${kcal(s.kcal)} burned` : null, s.avgHr ? `avg ${Math.round(s.avgHr)} bpm` : null, s.maxHr ? `max ${Math.round(s.maxHr)}` : null].filter(Boolean).join(' · ');
+  return h(
+    'div',
+    { class: 'heart-line' },
+    s.zones ? [zoneBar(s.zones), zoneKey(s.zones)] : null,
+    h('p', { class: 'hint' }, icon('health'), ' ', bits || 'The band has no heart rate for this time', s.zones ? '' : ' · set your max heart rate in Heart & calories to see zones'),
+  );
+}
+
+function sessionRow(s, max) {
+  const bits = [s.kcal !== null ? `${kcal(s.kcal)}` : null, s.avgHr ? `avg ${Math.round(s.avgHr)} bpm` : null, s.maxHr ? `max ${Math.round(s.maxHr)}` : null].filter(Boolean).join(' · ');
+  return h(
+    'div',
+    { class: 'session-row' },
+    h(
+      'div',
+      { class: 'top' },
+      h('div', {}, h('b', { dir: 'auto' }, s.name), s.workoutId === null ? h('span', { class: 'badge', style: { marginLeft: '8px' } }, 'band only') : null, h('div', { class: 'hint' }, `${span(s.start, s.end)} · ${minText((s.end - s.start) / 1000)}`)),
+      h('div', { class: 'hint' }, bits || 'no heart rate'),
+    ),
+    s.zones ? [zoneBar(s.zones, max), zoneKey(s.zones, max)] : null,
+  );
+}
+
+function zonesWeekCard(v) {
+  // Zone 1 is most of an ordinary day on your feet, so the bars show the training zones, 2 to 5.
+  const training = (z) => (z ? z.slice(1).reduce((a, b) => a + b, 0) : 0);
+  const max = Math.max(...v.week.map((d) => training(d.zones) / 60), 1);
+  const days = v.week.filter((d) => d.zones);
+  const week = days.length ? [0, 1, 2, 3, 4].map((i) => days.reduce((s, d) => s + d.zones[i], 0)) : null;
+  return card(
+    'Zones, last 7 days',
+    'Minutes a day in zones 2–5. Zone 1 (everyday moving) is in the totals only.',
+    h(
+      'div',
+      { class: 'cal-week' },
+      v.week.map((d) =>
+        h(
+          'a',
+          { class: `cal-day${d.day === v.day ? ' on' : ''}`, href: `#health/${d.day}`, title: d.zones ? `${shortDay(d.day)}: ${d.zones.map((s, i) => `Z${i + 1} ${minText(s)}`).join(', ')}` : `${shortDay(d.day)}: no heart rate` },
+          h(
+            'div',
+            { class: 'cal-bar-box' },
+            d.zones ? h('div', { class: 'cal-stack' }, d.zones.map((s, i) => (s > 0 && i > 0 ? h('i', { class: `zone-${i + 1}`, style: { height: `${(s / 60 / max) * 100}%` } }) : null))) : null,
+          ),
+          h('span', {}, WEEKDAY_SHORT(d.day)),
+        ),
+      ),
+    ),
+    week ? zoneKey(week, v.max) : null,
+  );
+}
+
+function maxHrCard(m) {
+  const input = h('input', { type: 'number', min: 100, max: 240, step: 1, value: m.source === 'set' ? m.maxHr : '', placeholder: m.maxHr ? String(m.maxHr) : 'e.g. 192', class: 'num-in', 'aria-label': 'Max heart rate in bpm' });
+  const save = oneAtATime(async (value) => {
+    try {
+      await api('/fitbit/max-hr', { method: 'PUT', body: { maxHr: value } });
+      say(value === null ? 'Back to the band’s max heart rate' : 'Max heart rate saved');
+      await render();
+    } catch (error) {
+      handle(error);
+    }
+  });
+  input.addEventListener('keydown', (e) => e.key === 'Enter' && save(numberOf(input)));
+  return card(
+    'Your zones',
+    m.maxHr
+      ? m.source === 'set' ? `From your max heart rate, ${m.maxHr} bpm.` : `From the band’s max heart rate, ${m.maxHr} bpm, worked out from your age. Put in yours if you know it.`
+      : 'Put in your max heart rate to see zones 1–5. A rough guess is 220 minus your age.',
+    m.zones.length
+      ? h(
+          'ul',
+          { class: 'list zone-table' },
+          m.zones.map((z, i) => h('li', {}, h('i', { class: `zone-swatch zone-${z.zone}` }), h('div', { class: 'grow' }, h('b', {}, `Zone ${z.zone}`), ` · ${ZONE_NAMES[i]}`, h('span', { class: 'hint' }, ` ${50 + i * 10}–${60 + i * 10}%`)), h('span', { class: 'num' }, `${z.min}–${z.max} bpm`))),
+        )
+      : null,
+    h('div', { class: 'row', style: { marginTop: '10px', gap: '8px' } }, input, h('span', { class: 'hint' }, 'bpm'), h('button', { class: 'btn primary', onclick: () => save(numberOf(input)) }, 'Save'), m.source === 'set' ? h('button', { class: 'btn ghost', onclick: () => save(null) }, 'Use the band’s') : null),
+  );
+}
+
+function burnedWeekCard(v) {
+  const max = Math.max(...v.week.map((d) => Math.max(d.totalKcal ?? 0, d.eatenKcal ?? 0)), 1);
+  const known = v.week.filter((d) => d.totalKcal !== null);
+  const avg = known.length ? known.reduce((s, d) => s + d.totalKcal, 0) / known.length : null;
+  return card(
+    'Burned, last 7 days',
+    avg !== null ? `${kcal(avg)} a day on average. The dashed line is what you ate.` : 'Nothing from the band this week yet.',
+    h(
+      'div',
+      { class: 'cal-week' },
+      v.week.map((d) =>
+        h(
+          'a',
+          { class: `cal-day${d.day === v.day ? ' on' : ''}`, href: `#health/${d.day}`, title: `${shortDay(d.day)}: ${d.totalKcal !== null ? `${kcal(d.totalKcal)} burned` : 'no band data'}${d.eatenKcal !== null ? `, ${kcal(d.eatenKcal)} eaten` : ''}` },
+          h(
+            'div',
+            { class: 'cal-bar-box' },
+            d.eatenKcal !== null ? h('div', { class: 'cal-target eaten', style: { bottom: `${(d.eatenKcal / max) * 100}%` } }) : null,
+            h('div', { class: 'cal-bar', style: { height: `${((d.totalKcal ?? 0) / max) * 100}%` } }),
+          ),
+          h('span', {}, WEEKDAY_SHORT(d.day)),
+        ),
+      ),
+    ),
+  );
+}
+
+function bandSleepCard(v) {
+  if (!v.sleep.length) return null;
+  return card(
+    'Sleep from the band',
+    'The sleep you woke from on this day.',
+    h(
+      'ul',
+      { class: 'list' },
+      v.sleep.map((s) =>
+        h(
+          'li',
+          {},
+          h('div', { class: 'grow' }, h('div', { class: 'text' }, `${span(s.start, s.end)}${s.main ? '' : ' · nap'}`), h('div', { class: 'hint' }, [s.deepMin !== null ? `deep ${Math.round(s.deepMin)} min` : null, s.remMin !== null ? `REM ${Math.round(s.remMin)} min` : null, s.lightMin !== null ? `light ${Math.round(s.lightMin)} min` : null, s.awakeMin !== null ? `awake ${Math.round(s.awakeMin)} min` : null].filter(Boolean).join(' · '))),
+          h('b', {}, s.asleepMin !== null ? duration(s.asleepMin * 60_000) : '—'),
+        ),
+      ),
+    ),
+  );
+}
+
+function fitbitCard(c) {
+  const connect = oneAtATime(async () => {
+    try {
+      const { url } = await api('/fitbit/connect', { method: 'POST' });
+      window.open(url, '_blank');
+      say('Sign in in the window that opened, then come back here');
+    } catch (error) {
+      handle(error);
+    }
+  });
+  const sync = oneAtATime(async () => {
+    try {
+      say('Bringing in the band’s data…');
+      const after = await api('/fitbit/sync', { method: 'POST' });
+      say(after.status?.ok === false ? after.status.message : 'Up to date', after.status?.ok === false);
+      await render();
+    } catch (error) {
+      handle(error);
+    }
+  });
+  if (!c.setUp) {
+    return card(
+      'Connect your Fitbit',
+      c.problem ?? 'Heart-rate zones and calories come from your band, through Google Health.',
+      h(
+        'ol',
+        { class: 'steps-list' },
+        h('li', {}, 'In Google Cloud Console, make a project and turn on the Google Health API.'),
+        h('li', {}, 'On the OAuth consent screen, add your own Google account as a test user.'),
+        h('li', {}, 'Create an OAuth client ID of type Desktop app.'),
+        h('li', {}, `Save its ID and secret as ${c.file} in رقيب’s data folder (the JSON Google lets you download works as it is).`),
+        h('li', {}, 'Come back here and press Connect.'),
+      ),
+      h('p', { class: 'hint' }, 'Or from a terminal: raqib fitbit connect. The README has the details.'),
+    );
+  }
+  const expires = c.refreshExpiresAt;
+  const expiringSoon = expires !== null && expires - Date.now() < 2 * 86_400_000;
+  const needsReconnect = !c.connected || c.status?.reconnect || (expires !== null && expires < Date.now());
+  return card(
+    'Fitbit',
+    needsReconnect ? (c.connected ? 'The sign-in has run out: connect again.' : 'Set up: sign in once to start bringing data in.') : c.status ? `Last synced ${new Date(c.status.at).toLocaleString('en-GB', { weekday: 'short', hour: '2-digit', minute: '2-digit' })}` : 'Connected: the first sync runs shortly.',
+    c.status && !c.status.ok && !needsReconnect ? h('p', { class: 'hint', style: { color: 'var(--danger)' } }, c.status.message) : null,
+    expires !== null && !needsReconnect ? h('p', { class: 'hint', style: expiringSoon ? { color: 'var(--dawn-ink)' } : {} }, `The sign-in runs out ${new Date(expires).toLocaleString('en-GB', { weekday: 'long', hour: '2-digit', minute: '2-digit' })}, since the Google project is in Testing. Publishing it keeps the sign-in.`) : null,
+    h('div', { class: 'row', style: { marginTop: '10px', gap: '8px' } }, needsReconnect || expiringSoon ? h('button', { class: 'btn primary', onclick: connect }, 'Connect') : null, !needsReconnect ? h('button', { class: 'btn', onclick: sync }, 'Sync now') : null),
+  );
+}
+
+async function heartView(key) {
+  const v = await api(`/fitbit?date=${key}`);
+  const c = v.connection;
+  if (!c.setUp || (!c.connected && !v.week.some((d) => d.totalKcal !== null))) return h('div', { class: 'grid cols-2' }, h('div', { class: 'stack' }, fitbitCard(c), maxHrCard(v.max)));
+  const t = v.today;
+  const above = (z) => (z ? Math.round((z[1] + z[2] + z[3] + z[4]) / 60) : null);
+  const weekMin = v.week.reduce((s, d) => s + (above(d.zones) ?? 0), 0);
+  const eaten = v.week.find((d) => d.day === key)?.eatenKcal ?? null;
+  return [
+    h(
+      'div',
+      { class: 'stats' },
+      stat('Burned', t?.totalKcal != null ? kcal(t.totalKcal) : '—', t?.totalKcal != null ? [t.activeKcal != null ? `${kcal(t.activeKcal)} active` : '', eaten !== null ? ` · ate ${kcal(eaten)}` : ''] : 'nothing from the band'),
+      stat('Zone 2 and up', t?.zones ? `${above(t.zones)} min` : '—', v.max.maxHr ? `${weekMin} min in 7 days` : 'set your max heart rate'),
+      stat('Resting heart', t?.restingHr != null ? `${Math.round(t.restingHr)} bpm` : '—', t?.hrvMs != null ? `HRV ${Math.round(t.hrvMs)} ms` : 'HRV not in yet'),
+      stat('Steps', t?.steps != null ? t.steps.toLocaleString('en-GB') : '—', key === today() ? 'so far today' : 'that day'),
+    ),
+    h(
+      'div',
+      { class: 'grid cols-2' },
+      h(
+        'div',
+        { class: 'stack' },
+        card(
+          'Sessions',
+          'Your time in each zone, for workouts you logged and what the band recorded.',
+          v.sessions.length ? v.sessions.map((s) => sessionRow(s, v.max)) : h('p', { class: 'empty' }, 'No sessions on this day.'),
+          v.untimed.length ? h('p', { class: 'hint', style: { marginTop: '8px' } }, `${v.untimed.join(', ')}: give ${v.untimed.length === 1 ? 'it' : 'them'} a start time and minutes in the Log to see zones.`) : null,
+        ),
+        t?.zones ? card('Zones on this day', 'All the time your heart was in a zone, in and out of workouts.', zoneBar(t.zones, v.max), zoneKey(t.zones, v.max)) : null,
+        bandSleepCard(v),
+      ),
+      h('div', { class: 'stack' }, zonesWeekCard(v), maxHrCard(v.max), burnedWeekCard(v), fitbitCard(c)),
+    ),
+  ];
+}
+
 let healthTab = (() => {
   try {
     return localStorage.getItem('raqib.healthTab') === 'exercise' ? 'exercise' : 'food';
@@ -4540,6 +4797,7 @@ async function healthPage(date) {
       : exerciseView === 'plans' ? await trainingPlans()
       : exerciseView === 'progress' ? await trainingProgress(key)
       : exerciseView === 'strength' ? await trainingStrength(key)
+      : exerciseView === 'heart' ? await heartView(key)
       : await trainingToday(key);
     return [head, exerciseViewTabs(), body];
   }
