@@ -440,10 +440,31 @@ function plannedSets(e: Exercise): HTMLElement {
   );
 }
 
-/** Seconds between each logged set and the one logged before it in the workout (any exercise). */
+/** Rest before each logged set since the one logged before it in the workout (any exercise): until Skip/Done, else until the set. */
 function gapsOf(all: Exercise[]): Map<number, number> {
   const timed = all.flatMap((x) => x.logged).filter((s) => s.at !== null).sort((a, b) => (a.at as number) - (b.at as number));
-  return new Map(timed.slice(1).map((s, i) => [s.id, Math.round(((s.at as number) - (timed[i]!.at as number)) / 1000)]));
+  return new Map(
+    timed.slice(1).map((s, i) => {
+      const prev = timed[i]!;
+      const until = prev.restEnd !== null && prev.restEnd >= (prev.at as number) ? Math.min(prev.restEnd, s.at as number) : (s.at as number);
+      return [s.id, Math.round((until - (prev.at as number)) / 1000)];
+    }),
+  );
+}
+
+/** When Skip/Done was pressed on this page, so the clock stops at once (the server's restEnd follows). */
+let restEndedAt: number | null = null;
+
+/** Skip/Done: the timer goes, and the rest after the last set ends now. */
+function endRest(): void {
+  const at = Date.now();
+  const resting = !!restNow();
+  stopRest();
+  if (!resting || lastLoggedAt(today?.kind === 'day' ? today.exercises : []) === null) return;
+  restEndedAt = at;
+  render();
+  // Sent after any set still saving (Convex keeps a client's mutations in order), so it lands on that one.
+  void client?.mutation(api.training.endRest, { key: key!, date, at }).catch(() => undefined);
 }
 
 /** When the last set was logged: a pending one counts from its tap. */
@@ -458,6 +479,9 @@ function sinceLastSet(t: { exercises: Exercise[]; workout: { end: number | null 
   window.clearInterval(sinceTick);
   const last = lastLoggedAt(t.exercises);
   if (last === null || t.workout?.end) return null;
+  // Skip/Done after that set: the rest is over and stays at what it was.
+  const ended = Math.max(restEndedAt ?? 0, ...t.exercises.flatMap((x) => x.logged.filter((s) => s.at === last).map((s) => s.restEnd ?? 0)));
+  if (ended >= last) return h('span', { class: 'since', 'aria-label': 'Rest after your last set' }, 'Rested ', h('strong', { class: 'since-time' }, mmss(Math.round((ended - last) / 1000))));
   const value = h('strong', { class: 'since-time' }, mmss(Math.max(0, Math.round((Date.now() - last) / 1000))));
   sinceTick = window.setInterval(() => {
     if (!value.isConnected) return window.clearInterval(sinceTick);
@@ -898,7 +922,7 @@ function renderTimer(): void {
         h('button', { class: 'btn timer-btn', onclick: () => addRest(-30), 'aria-label': '30 seconds less' }, '−30'),
         h('div', { class: 'timer-mid', role: 'timer', 'aria-live': over ? 'assertive' : 'off' }, h('strong', { class: 'timer-time' }), h('span', { class: 'timer-label' })),
         h('button', { class: 'btn timer-btn', onclick: () => addRest(30), 'aria-label': '30 seconds more' }, '+30'),
-        h('button', { class: 'btn timer-btn', onclick: () => stopRest(), 'aria-label': over ? 'Dismiss the timer' : 'Skip rest' }, over ? 'Done' : 'Skip'),
+        h('button', { class: 'btn timer-btn', onclick: () => endRest(), 'aria-label': over ? 'Dismiss the timer' : 'Skip rest' }, over ? 'Done' : 'Skip'),
         canFloat()
           ? h('button', { class: `btn timer-btn timer-float${out ? ' on' : ''}`, onclick: () => void floatTimer(), 'aria-label': out ? 'Bring the timer back into the app' : 'Float the timer over other apps', 'aria-pressed': String(out), title: 'Float over other apps' }, '⧉')
           : null,

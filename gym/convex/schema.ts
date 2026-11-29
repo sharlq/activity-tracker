@@ -20,6 +20,8 @@ export const set = v.object({
   flag: nullable(v.string()),
   /** When it was logged here (ms); null for sets that came from the PC. */
   at: nullable(v.number()),
+  /** When the rest timer after it was stopped (Skip/Done), so the rest ends there (ms). */
+  restEnd: v.optional(v.number()),
 });
 
 export const exerciseLog = v.object({ exercise: v.string(), formReset: v.boolean(), note: nullable(v.string()) });

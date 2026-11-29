@@ -1,12 +1,18 @@
 // Time between logging sets: when you tapped "Log set" for one, then the next, in the same
-// workout (whatever the exercise). It's the rest plus the set itself, measured from the
-// taps, so it's right even when the rest timer was skipped or missed.
+// workout (whatever the exercise). When the rest timer's Skip/Done was pressed after a set
+// (restEnd), the rest stops there, so the set itself isn't counted as rest; without it,
+// it's the rest plus the set, from the taps, right even when the timer was missed.
 
-/** Seconds since the set logged before it in the workout, by set; null for the first, or without a time. */
-export function gapsBetweenSets<T extends { num: number; at: number | null }>(sets: readonly T[]): Map<number, number | null> {
+/** Seconds of rest before each set, since the one logged before it; null for the first, or without a time. */
+export function gapsBetweenSets<T extends { num: number; at: number | null; restEnd?: number | null }>(sets: readonly T[]): Map<number, number | null> {
   const timed = sets.filter((s): s is T & { at: number } => typeof s.at === 'number').sort((a, b) => a.at - b.at || a.num - b.num);
   const out = new Map<number, number | null>(sets.map((s) => [s.num, null]));
-  for (let i = 1; i < timed.length; i++) out.set((timed[i] as T).num, Math.round(((timed[i] as T & { at: number }).at - (timed[i - 1] as T & { at: number }).at) / 1000));
+  for (let i = 1; i < timed.length; i++) {
+    const prev = timed[i - 1] as T & { at: number };
+    const cur = timed[i] as T & { at: number };
+    const until = typeof prev.restEnd === 'number' && prev.restEnd >= prev.at ? Math.min(prev.restEnd, cur.at) : cur.at;
+    out.set(cur.num, Math.round((until - prev.at) / 1000));
+  }
   return out;
 }
 

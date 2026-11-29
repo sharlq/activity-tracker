@@ -57,6 +57,8 @@ export const today = query({
     const supersets = supersetInfo(dayDocs, data.supersets.filter((g) => g.dayNum === view.day.id));
     // How hard each set felt (RPE), which the engine's view of a set doesn't carry.
     const rpeOf = new Map((workout?.sets ?? []).map((s) => [s.num, s.rpe]));
+    // When Skip/Done ended the rest after a set.
+    const restEndOf = new Map((workout?.sets ?? []).map((s) => [s.num, s.restEnd ?? null]));
     return {
       kind: 'day' as const,
       plan: { num: plan.num, name: plan.name },
@@ -92,7 +94,7 @@ export const today = query({
         lowestOk: state.suggestion.lowestOk,
         progress: state.progress,
         flags: state.flags,
-        logged: logged.map((s) => ({ ...s, rpe: rpeOf.get(s.id) ?? null })),
+        logged: logged.map((s) => ({ ...s, rpe: rpeOf.get(s.id) ?? null, restEnd: restEndOf.get(s.id) ?? null })),
         now: now ? { kind: now.kind, message: now.message } : null,
       })),
     };
@@ -134,6 +136,22 @@ export const logSet = mutation({
     // A set after "Finish" opens the workout again.
     await ctx.db.patch(workout._id, { sets: [...workout.sets, set], end: null, minutes: null, updatedAt: now });
     return { workoutNum: workout.num, setNum: num };
+  },
+});
+
+/** Skip/Done on the rest timer: the rest after the latest set that day ends now, not at the next set. */
+export const endRest = mutation({
+  args: { key: v.string(), date: day, at: v.number() },
+  handler: async (ctx, { key, date, at }) => {
+    checkGymKey(key);
+    if (!isDay(date)) throw new ConvexError('date must look like 2026-11-15');
+    const workouts = (await ctx.db.query('workouts').withIndex('by_day', (q) => q.eq('day', date)).collect()).filter((w) => !w.deleted && w.end === null);
+    let latest: { w: Doc<'workouts'>; num: number; at: number } | null = null;
+    for (const w of workouts) for (const s of w.sets) if (s.at !== null && s.at <= at && (!latest || s.at > latest.at)) latest = { w, num: s.num, at: s.at };
+    if (!latest) return null;
+    const { w, num } = latest;
+    await ctx.db.patch(w._id, { sets: w.sets.map((s) => (s.num === num ? { ...s, restEnd: at } : s)), updatedAt: Date.now() });
+    return { workoutNum: w.num, setNum: num };
   },
 });
 

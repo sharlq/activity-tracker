@@ -48,6 +48,9 @@ test('gapsBetweenSets: seconds since the set logged before it, in tap order, wha
     { num: 1, at: 1_000 }, { num: 3, at: 181_000 }, { num: 2, at: 91_000 }, { num: 4, at: null },
   ]);
   assert.deepEqual([...gaps.entries()].sort((a, b) => a[0] - b[0]), [[1, null], [2, 90], [3, 90], [4, null]]);
+  // Skip/Done on the rest timer ends the rest there; the set after it isn't rest.
+  const stopped = gapsBetweenSets([{ num: 1, at: 1_000, restEnd: 61_000 }, { num: 2, at: 91_000 }]);
+  assert.equal(stopped.get(2), 60);
   assert.equal(averageGap([null, 90, 150]), 120);
   assert.equal(averageGap([null]), null);
 });
