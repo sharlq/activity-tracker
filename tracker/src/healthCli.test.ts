@@ -22,8 +22,10 @@ describe('health from the command line', () => {
       ],
       week: [{ day: '2026-11-14', calories: 650, protein: 0, items: 2 }],
       recent: [],
+      burned: [{ day: '2026-11-14', total: 2480, active: 610 }],
     };
     const text = healthText(view);
+    assert.match(text, /Burned \(band\): 2,480 kcal \(610 kcal active\) · 1,830 kcal more than eaten/);
     assert.match(text, /650 kcal of 600 kcal \(50 kcal over\)/);
     assert.ok(text.indexOf('Dates  (no amounts)') < text.indexOf('Machboos'));
     assert.match(text, /81\.2 kg on 2026-11-14 · body fat 21\.5% \(-0\.8 kg since 2026-11-01\)/);

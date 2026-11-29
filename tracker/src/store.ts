@@ -389,6 +389,80 @@ const MIGRATIONS: string[] = [
   ${machineSwapSql(Date.now(), MACHINE_SWAPS.filter((s) => s.exercise.name === STANDING_CALF_RAISE))}
   ${calfWorkSql(Date.now())}
   `,
+  // What the band (Fitbit, through the Google Health API) measured: each day's calories burned,
+  // steps, resting heart rate, HRV and time in heart-rate zones; its exercise sessions and sleep;
+  // and the heart rate and calories over each workout logged here (googleHealth.ts, wearable.ts).
+  `
+  CREATE TABLE wearable_days (
+    day             TEXT PRIMARY KEY,
+    total_kcal      REAL,
+    active_kcal     REAL,
+    steps           INTEGER,
+    resting_hr      REAL,
+    hrv_ms          REAL,
+    zone_light_s    REAL,
+    zone_moderate_s REAL,
+    zone_vigorous_s REAL,
+    zone_peak_s     REAL,
+    updated_ms      INTEGER NOT NULL
+  );
+
+  CREATE TABLE wearable_sessions (
+    id              TEXT PRIMARY KEY,
+    day             TEXT NOT NULL,
+    start_ms        INTEGER NOT NULL,
+    end_ms          INTEGER NOT NULL,
+    type            TEXT,
+    name            TEXT,
+    active_s        REAL,
+    kcal            REAL,
+    avg_hr          REAL,
+    zone_minutes    REAL,
+    zone_light_s    REAL,
+    zone_moderate_s REAL,
+    zone_vigorous_s REAL,
+    zone_peak_s     REAL,
+    updated_ms      INTEGER NOT NULL
+  );
+  CREATE INDEX idx_wearable_sessions_day ON wearable_sessions (day);
+
+  CREATE TABLE wearable_sleep (
+    id         TEXT PRIMARY KEY,
+    day        TEXT NOT NULL,
+    start_ms   INTEGER NOT NULL,
+    end_ms     INTEGER NOT NULL,
+    asleep_min REAL,
+    awake_min  REAL,
+    light_min  REAL,
+    deep_min   REAL,
+    rem_min    REAL,
+    main       INTEGER NOT NULL DEFAULT 0,
+    updated_ms INTEGER NOT NULL
+  );
+  CREATE INDEX idx_wearable_sleep_day ON wearable_sleep (day);
+
+  CREATE TABLE workout_heart (
+    workout_id      INTEGER PRIMARY KEY,
+    start_ms        INTEGER NOT NULL,
+    end_ms          INTEGER NOT NULL,
+    total_kcal      REAL,
+    active_kcal     REAL,
+    avg_hr          REAL,
+    max_hr          REAL,
+    zone_light_s    REAL,
+    zone_moderate_s REAL,
+    zone_vigorous_s REAL,
+    zone_peak_s     REAL,
+    updated_ms      INTEGER NOT NULL
+  );
+  `,
+  // The band's heart rate itself (JSON: start, step in seconds, bpm per step), so zones 1–5 come
+  // from your max heart rate and change with it (heartZones.ts).
+  `
+  ALTER TABLE wearable_days ADD COLUMN hr_series TEXT;
+  ALTER TABLE wearable_sessions ADD COLUMN hr_series TEXT;
+  ALTER TABLE workout_heart ADD COLUMN hr_series TEXT;
+  `,
 ];
 
 /** Brings a database up to the newest schema. Safe to call from several connections. */

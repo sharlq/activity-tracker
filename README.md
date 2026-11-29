@@ -467,6 +467,85 @@ It's stored in the `screen_events` table (`screen`, `process_name`, `exe_path`, 
 `domain`, `start_ms`, `end_ms`), and `purge` deletes it with the events. Turn it off in
 Settings.
 
+## Fitbit: heart-rate zones and calories burned
+
+رقيب can bring in what a Fitbit band (the Fitbit Air, or any Fitbit) measures, through the
+Google Health API. (The old Fitbit Web API was switched off on 2 November 2026.) This is the
+one part of رقيب that reaches the internet: it only **reads** from your own Google account,
+and nothing is ever sent there.
+
+You get:
+
+- **Each workout's heart-rate zones 1–5:** the time in each zone, average and top heart rate,
+  and calories burned, read over the time of every workout you log, including the gym app's.
+  A workout needs a start time and minutes for this. When the band recorded the same session
+  itself, its calories are used.
+- **Sessions only the band recorded,** like football, shown with their zones.
+- **Each day:** calories burned (total and active), steps, resting heart rate, HRV, and time in
+  each zone, against what you ate.
+
+The zones are a share of your max heart rate:
+
+| Zone | Max heart rate | Feels |
+|---|---|---|
+| 1 | 50–60% | Very light: warm-up, recovery |
+| 2 | 60–70% | Light: easy and steady |
+| 3 | 70–80% | Moderate: comfortably hard |
+| 4 | 80–90% | Hard: threshold |
+| 5 | 90–100% | Maximum: all-out |
+
+Set your max heart rate under **Your zones**, or with `raqib fitbit max 192`. Until you do,
+رقيب uses the band's own max heart rate, which Fitbit works out from your age.
+`raqib fitbit max band` goes back to the band's. Changing it redraws every zone, past ones
+too, because رقيب keeps the heart rate itself: every 10 seconds during workouts, and every
+minute for the rest of the day.
+- **Sleep from the band:** asleep time and stages.
+
+It's under **Health → Exercise → Heart & calories**, with zones on each workout in the **Log**
+and **Burned** on the Food page. From a terminal, run `raqib fitbit`.
+
+### Set it up (once)
+
+1. In the [Google Cloud Console](https://console.cloud.google.com/), make a project and turn
+   on the **Google Health API**.
+2. **OAuth consent screen:** choose External, and add your own Google account under **Test
+   users**.
+3. **Credentials → Create OAuth client ID → Desktop app.** A Web application client works
+   too, if you give it the redirect URI `http://127.0.0.1:47615/callback`.
+4. Save the client's ID and secret as `google-health.json` in the data folder
+   (`%USERPROFILE%\.activity-tracker`). The JSON file Google lets you download works as it
+   is. Otherwise write:
+
+   ```json
+   { "clientId": "….apps.googleusercontent.com", "clientSecret": "…" }
+   ```
+
+5. Sign in to the Google Health app on your phone with the same Google account, so the band's
+   data is in that account.
+6. Connect once, either from the **Connect** button in Heart & calories or with:
+
+```bash
+npm run raqib -- fitbit connect
+```
+
+After that, رقيب syncs every half hour and when its window opens. It reads the last 14 days
+the first time. To sync right away, run:
+
+```bash
+npm run raqib -- fitbit sync
+```
+
+**The sign-in runs out after 7 days** while the Google project is in Testing. رقيب shows
+when it will run out, and a Connect button once it has. To keep it for good, publish the app
+on the OAuth consent screen. Google may then show an "unverified app" warning when you sign
+in, which is fine for your own use. `raqib fitbit disconnect` forgets the sign-in.
+
+The band's data reaches Google only when the Google Health app syncs it from your phone,
+about every 15 minutes while that app is open.
+
+The data is kept in `wearable_days`, `wearable_sessions`, `wearable_sleep` and
+`workout_heart`. The sign-in is kept in `google-health-token.json`, in the data folder.
+
 ## Configuration
 
 Edit `config/config.json`, then restart the tracker. An invalid file stops the tracker

@@ -28,6 +28,7 @@ import { pcTimeByProject, projectWeek } from './projects.ts';
 import { EventReader } from './reader.ts';
 import { exerciseRoutes } from './uiExercise.ts';
 import { healthRoutes } from './uiHealth.ts';
+import { heartRoutes } from './uiHeart.ts';
 import { trainingRoutes } from './uiTraining.ts';
 import { projectRoutes } from './uiProjects.ts';
 import { proposalRoutes } from './uiProposals.ts';
@@ -80,7 +81,7 @@ const COOKIE = 'raqib';
 const PAGES = new Set(['more', 'today', 'morning', 'evening', 'back', 'week', 'proposed', 'projects', 'health', 'reminders', 'settings']);
 
 /** Activities you might log for time away from the PC, besides the screen categories. */
-export const LIFE_CATEGORIES = ['sleep', 'in bed', 'sleep routine', 'pre shower', 'meal', 'exercise', 'errand', 'commute', 'social', 'rest', 'prayer', 'chores', 'study'];
+export const LIFE_CATEGORIES = ['sleep', 'in bed', 'sleep routine', 'pre shower', 'shower', 'post shower', 'meal', 'exercise', 'errand', 'commute', 'social', 'rest', 'prayer', 'chores', 'study'];
 
 export function cookieValue(token: string): string {
   return createHash('sha256').update(`raqib-ui:${token}`).digest('hex');
@@ -177,6 +178,8 @@ export interface UiDeps {
   hostNames?: readonly string[];
   /** Opening the window from a phone on the home network (phone.ts); absent in the demo. */
   phone?: PhoneAccess;
+  /** Brings in the band's data now (googleHealth.ts); absent when Fitbit sync is off. */
+  syncFitbit?: (why: string, gapMs?: number) => Promise<void> | null;
 }
 
 export interface DayView {
@@ -826,6 +829,7 @@ export function createUi(deps: UiDeps) {
     }
 
     if (await healthRoutes(journal, method, route, url, request, response, dayKey(now()), now())) return;
+    if (await heartRoutes(journal, method, route, url, request, response, dayKey(now()), deps.syncFitbit)) return;
     if (await exerciseRoutes(journal, method, route, url, request, response, dayKey(now()), now())) return;
     if (await trainingRoutes(journal, method, route, url, request, response, dayKey(now()), now())) return;
     const jobFor = (date: string) => jobWindow(readSettings(journal), parseLocalDate(date) as number);

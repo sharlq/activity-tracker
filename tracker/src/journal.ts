@@ -14,6 +14,7 @@ import { migrate } from './store.ts';
 import type { BodyGoal, CheckpointDay, PlanDay, PlanExercise, TrainingSet, WeighIn } from './trainingTypes.ts';
 import type { ApplyChoice, Proposal, ProposalStatus, WeekProposal } from './weekPlan.ts';
 import { blockTimes } from './weekPlan.ts';
+import { WearableStore } from './wearable.ts';
 export type { BodyGoal, CheckpointDay, PlanDay, PlanExercise, TrainingSet, TrainingSource, WeighIn } from './trainingTypes.ts';
 
 export interface AudioSource {
@@ -417,6 +418,8 @@ const reminderFromRow = (row: ReminderRow): Reminder => ({
 
 export class Journal {
   private readonly db: Database.Database;
+  /** What the band measured (wearable.ts). */
+  readonly wearable: WearableStore;
 
   constructor(path: string) {
     this.db = new Database(path);
@@ -425,6 +428,7 @@ export class Journal {
     this.db.pragma('busy_timeout = 5000');
     this.db.pragma('secure_delete = ON');
     migrate(this.db);
+    this.wearable = new WearableStore(this.db);
   }
 
   // Background audio -------------------------------------------------------

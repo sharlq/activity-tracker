@@ -1055,3 +1055,32 @@ input.pair-code { font-size: 24px !important; letter-spacing: 0.2em; text-align:
   .tab.active i { background: var(--accent-soft); }
   body.compact .tabbar { display: none; }
 }
+
+/* Heart-rate zones 1–5 (heartZones.ts): grey, blue, green, orange, red, as on most watches. */
+:root { --zone-1: #9aa6a3; --zone-2: #3f84cc; --zone-3: #2f9150; --zone-4: #e0892b; --zone-5: #c8372d; }
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme='light']) { --zone-1: #6f7b78; --zone-2: #5ea2ea; --zone-3: #4cc072; --zone-4: #f0a24f; --zone-5: #ff6b5c; }
+}
+:root[data-theme='dark'] { --zone-1: #6f7b78; --zone-2: #5ea2ea; --zone-3: #4cc072; --zone-4: #f0a24f; --zone-5: #ff6b5c; }
+.zone-1 { background: var(--zone-1); } .zone-2 { background: var(--zone-2); } .zone-3 { background: var(--zone-3); }
+.zone-4 { background: var(--zone-4); } .zone-5 { background: var(--zone-5); }
+.zone-table li { align-items: center; }
+.zone-table .num { font-variant-numeric: tabular-nums; font-weight: 650; }
+.zone-swatch { width: 12px; height: 12px; border-radius: 3px; flex: none; margin-right: 10px; }
+.zone-bar { display: flex; height: 10px; border-radius: var(--radius-bar); overflow: hidden; background: var(--track); gap: 1px; }
+.zone-bar > i { display: block; min-width: 2px; }
+.zone-key { display: flex; flex-wrap: wrap; gap: 4px 14px; margin-top: 6px; font-size: 12.5px; color: var(--ink-muted); font-variant-numeric: tabular-nums; }
+.zone-key span { display: inline-flex; align-items: center; gap: 6px; }
+.zone-key i { width: 10px; height: 10px; border-radius: 3px; display: inline-block; }
+.zone-key b { color: var(--ink); font-weight: 650; }
+.cal-stack { position: absolute; inset: 0; display: flex; flex-direction: column-reverse; gap: 1px; }
+.steps-list { margin: 0 0 8px; padding-left: 20px; line-height: 1.6; }
+.cal-stack > i { display: block; }
+.heart-line { margin: 2px 0 10px; }
+.heart-line .hint { margin-top: 4px; }
+.session-row { padding: 10px 0; border-top: 1px solid var(--line); }
+.session-row:first-child { border-top: 0; padding-top: 0; }
+.session-row .top { display: flex; justify-content: space-between; gap: 12px; align-items: baseline; flex-wrap: wrap; }
+.session-row .top b { font-weight: 650; }
+.session-row .zone-bar { margin-top: 8px; }
+.cal-target.eaten { border-top: 2px dashed var(--ink); }

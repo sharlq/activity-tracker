@@ -7,6 +7,8 @@ import { parseSets, SetSpecError } from './exercise.ts';
 import type { ExerciseHistory, Journal, NewSet, NewWorkout, Workout, WorkoutChange, WorkoutKind } from './journal.ts';
 import { WORKOUT_KINDS } from './journal.ts';
 import { dayKey } from './planner.ts';
+import type { HeartSession } from './uiHeart.ts';
+import { heartSessions, maxHrOf } from './uiHeart.ts';
 
 type Body = Record<string, unknown>;
 
@@ -19,6 +21,8 @@ export interface ExerciseView {
   recent: string[];
   /** Best set and last time for that day's exercises and the recent ones. */
   history: ExerciseHistory[];
+  /** Heart rate, zones and calories the band read over each workout, by workout id. */
+  hearts: Record<number, HeartSession>;
 }
 
 function day(value: unknown): string {
@@ -111,6 +115,11 @@ export function buildExercise(journal: Journal, date: string): ExerciseView {
     }),
     recent,
     history: journal.exerciseHistory(names),
+    hearts: Object.fromEntries(
+      heartSessions(workouts, journal.wearable.workoutHearts(date, date), journal.wearable.sessions(date, date), maxHrOf(journal).maxHr, journal.wearable.days(date, date)[0]?.series ?? null).sessions
+        .filter((s) => s.workoutId !== null && (s.zones !== null || s.kcal !== null || s.avgHr !== null))
+        .map((s) => [s.workoutId, s]),
+    ),
   };
 }
 
