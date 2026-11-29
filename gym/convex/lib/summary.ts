@@ -24,7 +24,7 @@ export interface SummaryExercise {
   repRange: string | null;
   /** What the engine said to lift before today. */
   aimLabel: string | null;
-  /** rest: seconds since the set logged before it (rest plus the set), null for the first. */
+  /** rest: seconds since the set logged before it (until Skip/Done on the timer, else rest plus the set), null for the first. */
   logged: { weight: number | null; reps: number | null; rest: number | null }[];
   /** Average time between this exercise's own sets. */
   avgRest: number | null;
