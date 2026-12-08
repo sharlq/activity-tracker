@@ -499,7 +499,14 @@ Set your max heart rate under **Your zones**, or with `raqib fitbit max 192`. Un
 `raqib fitbit max band` goes back to the band's. Changing it redraws every zone, past ones
 too, because رقيب keeps the heart rate itself: every 10 seconds during workouts, and every
 minute for the rest of the day.
-- **Sleep from the band:** asleep time and stages.
+
+**Sleep from the band:** each night stage by stage (awake, REM, light, deep), with time asleep
+and in bed, how long you took to fall asleep, how often you woke, and your heart rate while
+asleep (average and lowest). Once the band has finished working a night out, رقيب logs it as
+a **Sleep** entry, so **Last night** on Today and the day's timeline have it without you
+logging anything. Each night is logged once: one you already logged yourself is left alone,
+and one you delete stays deleted. If the band later moves the times, the entry moves too,
+unless you changed it.
 
 It's under **Health → Exercise → Heart & calories**, with zones on each workout in the **Log**
 and **Burned** on the Food page. From a terminal, run `raqib fitbit`.
@@ -543,7 +550,7 @@ in, which is fine for your own use. `raqib fitbit disconnect` forgets the sign-i
 The band's data reaches Google only when the Google Health app syncs it from your phone,
 about every 15 minutes while that app is open.
 
-The data is kept in `wearable_days`, `wearable_sessions`, `wearable_sleep` and
+The data is kept in `wearable_days`, `wearable_sessions`, `wearable_sleep`, `wearable_sleep_logged` and
 `workout_heart`. The sign-in is kept in `google-health-token.json`, in the data folder.
 
 ## Configuration

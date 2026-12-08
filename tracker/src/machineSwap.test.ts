@@ -61,7 +61,7 @@ test('the hip thrust machine takes the Smith hip thrust’s place, goals from 80
     const file = join(dir, 'data.db');
     new Store(file).close();
     const db = new Database(file);
-    const plan = db.prepare("SELECT d.name AS day, e.id, e.position, e.name, e.active, e.step_kg FROM plan_exercises e JOIN plan_days d ON d.id = e.day_id WHERE e.name LIKE '%Hip Thrust%' ORDER BY e.active DESC").all() as Record<string, unknown>[];
+    const plan = db.prepare("SELECT d.name AS day, e.id, e.position, e.name, e.active, e.step_kg FROM plan_exercises e JOIN plan_days d ON d.id = e.day_id WHERE e.name LIKE '%Hip Thrust%' AND d.name = 'Lower B' ORDER BY e.active DESC").all() as Record<string, unknown>[];
     assert.deepEqual(plan.map((r) => [r['day'], r['position'], r['name'], r['active']]), [['Lower B', 3, 'Iso-Lateral Hip Thrust (Machine)', 1], ['Lower B', 3, 'Smith Machine Hip Thrust', 0]]);
     const goals = db.prepare('SELECT weight_kg FROM exercise_goals WHERE plan_exercise_id = ? ORDER BY day').all(plan[0]!['id']).map((r) => (r as { weight_kg: number }).weight_kg);
     assert.deepEqual(goals, [80, 90, 100, 110, 120]);
@@ -75,7 +75,7 @@ test('the hip thrust machine takes the Smith hip thrust’s place, goals from 80
     assert.deepEqual(sets.map((s) => [s.exercise, s.flag]), [['Iso-Lateral Hip Thrust (Machine)', FORM_FLAG], ['Iso-Lateral Hip Thrust (Machine)', 'outlier'], ['Barbell Squat', null], ['Iso-Lateral Hip Thrust (Machine)', null]]);
     // One side's 40 kg is both sides' 80, once however often it runs.
     assert.equal((db.prepare('SELECT weight_kg AS w FROM workout_sets ORDER BY id DESC LIMIT 1').get() as { w: number }).w, 80);
-    assert.equal((db.prepare("SELECT COUNT(*) AS n FROM plan_exercises WHERE name = 'Iso-Lateral Hip Thrust (Machine)'").get() as { n: number }).n, 1);
+    assert.equal((db.prepare("SELECT COUNT(*) AS n FROM plan_exercises e JOIN plan_days d ON d.id = e.day_id WHERE e.name = 'Iso-Lateral Hip Thrust (Machine)' AND d.name = 'Lower B'").get() as { n: number }).n, 1);
     db.close();
   } finally {
     rmSync(dir, { recursive: true, force: true });

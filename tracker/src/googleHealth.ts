@@ -19,7 +19,7 @@ import type { Logger } from './logger.ts';
 import { dayKey } from './planner.ts';
 import type { HrSeries } from './heartZones.ts';
 import { hrStats } from './heartZones.ts';
-import type { WearableDay, WearableSession, WearableSleep, WorkoutHeart, ZoneBounds, ZoneName, Zones } from './wearable.ts';
+import type { SleepStage, SleepStageName, WearableDay, WearableSession, WearableSleep, WorkoutHeart, ZoneBounds, ZoneName, Zones } from './wearable.ts';
 import { WearableStore, ZONE_BOUNDS_KEY } from './wearable.ts';
 
 export const GOOGLE_HEALTH_FILE = 'google-health.json';
@@ -427,6 +427,8 @@ export function parseSession(p: Obj): WearableSession | null {
   };
 }
 
+const STAGE_OF: Record<string, SleepStageName> = { AWAKE: 'awake', REM: 'rem', LIGHT: 'light', DEEP: 'deep', ASLEEP: 'asleep', RESTLESS: 'restless' };
+
 export function parseSleep(p: Obj): WearableSleep | null {
   const s = obj(p['sleep']);
   const interval = obj(s['interval']);
@@ -434,10 +436,17 @@ export function parseSleep(p: Obj): WearableSleep | null {
   const end = timeOf(interval['endTime']);
   if (start === null || end === null || end <= start) return null;
   const summary = obj(s['summary']);
-  const stage = (type: string) => {
-    const item = (Array.isArray(summary['stagesSummary']) ? summary['stagesSummary'] : []).map(obj).find((x) => x['type'] === type);
-    return item ? numberOf(item['minutes']) : null;
+  const meta = obj(s['metadata']);
+  const stageSummary = (Array.isArray(summary['stagesSummary']) ? summary['stagesSummary'] : []).map(obj);
+  const stage = (type: string, field = 'minutes') => {
+    const item = stageSummary.find((x) => x['type'] === type);
+    return item ? numberOf(item[field]) : null;
   };
+  const stages = (Array.isArray(s['stages']) ? s['stages'] : [])
+    .map(obj)
+    .map((x) => ({ start: timeOf(x['startTime']), end: timeOf(x['endTime']), stage: STAGE_OF[String(x['type'] ?? '')] }))
+    .filter((x): x is SleepStage => x.start !== null && x.end !== null && x.end > x.start && x.stage !== undefined)
+    .sort((a, b) => a.start - b.start);
   return {
     id: String(p['dataPointName'] ?? p['name'] ?? `sleep:${start}`),
     day: dayKey(end),
@@ -448,7 +457,15 @@ export function parseSleep(p: Obj): WearableSleep | null {
     lightMin: stage('LIGHT'),
     deepMin: stage('DEEP'),
     remMin: stage('REM'),
-    main: obj(s['metadata'])['mainSleep'] === true,
+    main: meta['mainSleep'] === true,
+    inBedMin: numberOf(summary['minutesInSleepPeriod']) ?? Math.round((end - start) / 60_000),
+    toFallAsleepMin: numberOf(summary['minutesToFallAsleep']),
+    afterWakeMin: numberOf(summary['minutesAfterWakeUp']),
+    awakenings: stage('AWAKE', 'count'),
+    shortAwakenings: Array.isArray(s['shortAwakenings']) ? s['shortAwakenings'].length : null,
+    stages: stages.length ? stages : null,
+    // A night still being worked out says processed: false; one that doesn't say is taken as done.
+    processed: meta['processed'] !== false,
   };
 }
 
@@ -558,7 +575,11 @@ export async function syncRange(api: GoogleHealth, db: Database.Database, from: 
     api.list('sleep', `sleep.interval.civil_end_time >= "${from}" AND sleep.interval.civil_end_time < "${addDays(to, 1)}"`, { reconcile: true, pageSize: 25 }),
   );
   const sleeps = (sleep ?? []).map(parseSleep).filter((s): s is WearableSleep => s !== null && inRange(s.day));
-  if (sleep) store.replaceSleep(from, to, sleeps, now);
+  if (sleep) {
+    store.replaceSleep(from, to, sleeps, now);
+    // Each finished night goes into the day as a Sleep entry, so Today has it on its own.
+    store.logSleepEntries(sleeps, now);
+  }
 
   // Heart rate, zones and calories over each workout logged here that has a start and a length.
   // One already read is read again only if its time changed or it ended lately.

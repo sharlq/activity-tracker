@@ -1415,7 +1415,7 @@ export class Journal {
   // Training plan ----------------------------------------------------------
 
   planDays(): PlanDay[] {
-    return this.db.prepare('SELECT id, name, position, note FROM plan_days ORDER BY position, id').all() as PlanDay[];
+    return this.db.prepare('SELECT id, name, position, note, alternative_to AS alternativeTo FROM plan_days ORDER BY position, id').all() as PlanDay[];
   }
 
   planExercises({ all = false } = {}): PlanExercise[] {

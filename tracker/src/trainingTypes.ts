@@ -16,6 +16,11 @@ export interface PlanDay {
   name: string;
   position: number;
   note: string | null;
+  /**
+   * The day this one can be done in place of (Lower B · Football for Lower B): the rotation
+   * counts it as that day and never suggests it. Missing or null for an ordinary day.
+   */
+  alternativeTo?: number | null;
 }
 
 export interface PlanExercise {

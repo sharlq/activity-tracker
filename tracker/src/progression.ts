@@ -76,6 +76,12 @@ export function countedReps(rule: Pick<ExerciseRule, 'sets'>, reps: readonly (nu
   return reps.filter((r): r is number => typeof r === 'number' && Number.isFinite(r)).slice(0, Math.max(1, Math.round(rule.sets)));
 }
 
+/**
+ * A drill done the same way every time: bodyweight with one rep count, no range (3×3 jumps).
+ * Hitting it never means adding weight, and doing it the same again isn't a stall.
+ */
+export const fixedLoad = (rule: Pick<ExerciseRule, 'bodyweight' | 'repMin' | 'repMax'>): boolean => rule.bodyweight === true && rule.repMin === rule.repMax;
+
 /** What to do after a session: the first of too heavy, add weight, or hold. */
 export function verdict(rule: ExerciseRule, weight: number, reps: readonly (number | null | undefined)[]): Verdict {
   const sets = countedReps(rule, reps);
@@ -92,6 +98,7 @@ export function verdict(rule: ExerciseRule, weight: number, reps: readonly (numb
       beat: null,
     };
   }
+  if (total >= threshold && fixedLoad(rule)) return { ...base, kind: 'HOLD', message: 'All done: keep it the same', nextWeight: weight, beat: null };
   if (total >= threshold) return { ...base, kind: 'ADD_WEIGHT', message: `Add ${round(rule.step)} kg next time`, nextWeight: round(weight + rule.step), beat: null };
   return { ...base, kind: 'HOLD', message: 'Same weight: beat your reps', nextWeight: weight, beat: sets };
 }
@@ -186,12 +193,14 @@ const totalOf = (rule: ExerciseRule, s: Session) => countedReps(rule, s.reps).re
  * - regression: lighter than the session before, unless it was a form reset or the
  *   session before was too heavy (dropping then is the plan).
  * Copied sessions (from the old app) don't count; a form reset starts the count again.
+ * Fixed drills (fixedLoad: jumps) get none.
  */
 export function flags(rule: ExerciseRule, sessions: readonly Session[]): Flag[] {
   const real = sessions.filter((s) => !s.copied);
   const out: Flag[] = [];
   const last = real.at(-1);
-  if (!last) return out;
+  // A fixed drill is meant to stay the same, so none of these apply.
+  if (!last || fixedLoad(rule)) return out;
 
   // The run of sessions at the current weight, back to a weight change or a form reset.
   const run: Session[] = [];

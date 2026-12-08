@@ -1219,7 +1219,7 @@ function noteEditor({ value = '', placeholder, label = 'Note', onSave }) {
 }
 
 /** The morning or evening check-in: mood, energy, and a note written in the note editor. */
-function checkinCard(dayKeyValue, part, checkins, refresh, { title, note, withNote = false, notePrompt } = {}) {
+function checkinCard(dayKeyValue, part, checkins, refresh, { title, note, withNote = false, notePrompt, extra = [] } = {}) {
   const current = checkins.find((c) => c.part === part) ?? { mood: null, energy: null, note: null };
   const editor = withNote
     ? noteEditor({
@@ -1245,6 +1245,7 @@ function checkinCard(dayKeyValue, part, checkins, refresh, { title, note, withNo
     ratingRow('Mood', MOODS, current.mood, (v) => save({ mood: v })),
     ratingRow('Energy', ENERGY, current.energy, (v) => save({ energy: v })),
     editor,
+    ...extra,
   );
 }
 
@@ -1263,7 +1264,21 @@ function learnedCard(dayKeyValue, learned, { title } = {}) {
 function moodSummaryCard(day, refresh) {
   const morning = day.checkins.find((c) => c.part === 'morning');
   const evening = day.checkins.find((c) => c.part === 'evening');
-  if ((morning?.mood == null || morning?.energy == null) && day.date === today()) return checkinCard(day.date, 'morning', day.checkins, refresh, { title: 'Check in: how are you feeling?' });
+  // Today the morning ratings stay clickable all day, so mood and energy can each be picked (or changed)
+  // in any order — collapsing to a read-only summary after the first click locked the other one out.
+  if (day.date === today()) {
+    const done = morning?.mood != null && morning?.energy != null;
+    return checkinCard(day.date, 'morning', day.checkins, refresh, {
+      title: done ? 'Mood and energy' : 'Check in: how are you feeling?',
+      note: done ? `Morning · saved ${clock(morning.at)}` : (morning?.mood != null || morning?.energy != null) ? 'Pick both mood and energy' : null,
+      extra: [
+        h('div', { class: 'mini-checkins', style: { marginTop: '8px' } }, h('div', { class: 'part' }, h('span', {}, 'Evening'), h('span', {}, evening ? `${ratingText(MOODS, evening.mood)} · energy ${evening.energy ?? '—'}/5` : 'not yet'))),
+        morning?.note ? h('div', { class: 'note-summary' }, h('h3', {}, 'Morning note'), renderNote(morning.note)) : null,
+        evening?.note ? h('div', { class: 'note-summary' }, h('h3', {}, 'Evening note'), renderNote(evening.note)) : null,
+        !evening ? h('p', { class: 'hint', style: { marginTop: '8px' } }, 'The evening log asks again. ', h('a', { href: '#evening' }, 'Check in now')) : null,
+      ],
+    });
+  }
   const line = (label, c) =>
     h('div', { class: 'part' }, h('span', {}, label), h('span', {}, c ? `${ratingText(MOODS, c.mood)} · energy ${c.energy ?? '—'}/5` : 'not yet'));
   return card(
@@ -1366,8 +1381,18 @@ function sleepCard(day, refresh, { title = 'Last night' } = {}) {
     h('span', {}, 'Slept from'), bedInput, h('span', {}, 'to'), wakeInput,
     h('button', { class: 'btn primary', onclick: fromInputs }, 'Log sleep'),
   );
+  // The band's night, when it's this night (or nothing else is known): no logging or confirming.
+  const band = day.bandSleep && (!night || (night.start < day.bandSleep.end && night.end > day.bandSleep.start)) ? day.bandSleep : null;
   let body;
-  if (night) {
+  if (band) {
+    body = [
+      h('div', { class: 'sleep-line' }, minutes(band.asleepMin), h('small', {}, 'asleep'), ' ', h('span', { class: 'badge accent' }, 'from your Fitbit')),
+      night && night.source === 'logged' && (Math.abs(night.start - band.start) > 5 * 60_000 || Math.abs(night.end - band.end) > 5 * 60_000)
+        ? h('p', { class: 'hint' }, `You logged ${span(night.start, night.end)}; the band saw ${span(band.start, band.end)}.`)
+        : null,
+      sleepDetail(band),
+    ];
+  } else if (night) {
     body = [
       h('div', { class: 'sleep-line' }, duration(night.ms), h('small', {}, `${span(night.start, night.end)}`), ' ', h('span', { class: 'badge' }, night.source === 'logged' ? 'logged' : 'estimated from the PC')),
       night.source === 'estimated'
@@ -4654,23 +4679,106 @@ function burnedWeekCard(v) {
   );
 }
 
-function bandSleepCard(v) {
-  if (!v.sleep.length) return null;
-  return card(
-    'Sleep from the band',
-    'The sleep you woke from on this day.',
+// The band's night, stage by stage: a chart of the stages, the figures, and the split.
+const SLEEP_ROWS = [
+  ['awake', 'Awake'],
+  ['rem', 'REM'],
+  ['light', 'Light'],
+  ['deep', 'Deep'],
+];
+/** Nights the band only knows as asleep or restless draw on the Light and Awake rows. */
+const SLEEP_ROW_OF = { awake: 'awake', restless: 'awake', rem: 'rem', light: 'light', asleep: 'light', deep: 'deep' };
+const minutes = (m) => (m === null || m === undefined ? '—' : duration(m * 60_000));
+
+function hypnogram(s) {
+  const total = s.end - s.start;
+  const at = (t) => `${((t - s.start) / total) * 100}%`;
+  // An hour mark on each whole hour the night crosses.
+  const hours = [];
+  for (let t = new Date(s.start).setMinutes(60, 0, 0); t < s.end; t += 3_600_000) hours.push(t);
+  const label = SLEEP_ROWS.map(([k, name]) => `${name} ${minutes(s.stages.filter((x) => SLEEP_ROW_OF[x.stage] === k).reduce((a, x) => a + (x.end - x.start), 0) / 60_000)}`).join(', ');
+  return h(
+    'div',
+    { class: 'hypno', role: 'img', 'aria-label': `Sleep stages from ${span(s.start, s.end)}: ${label}` },
     h(
-      'ul',
-      { class: 'list' },
-      v.sleep.map((s) =>
+      'div',
+      { class: 'hypno-rows' },
+      SLEEP_ROWS.map(([k, name]) =>
         h(
-          'li',
-          {},
-          h('div', { class: 'grow' }, h('div', { class: 'text' }, `${span(s.start, s.end)}${s.main ? '' : ' · nap'}`), h('div', { class: 'hint' }, [s.deepMin !== null ? `deep ${Math.round(s.deepMin)} min` : null, s.remMin !== null ? `REM ${Math.round(s.remMin)} min` : null, s.lightMin !== null ? `light ${Math.round(s.lightMin)} min` : null, s.awakeMin !== null ? `awake ${Math.round(s.awakeMin)} min` : null].filter(Boolean).join(' · '))),
-          h('b', {}, s.asleepMin !== null ? duration(s.asleepMin * 60_000) : '—'),
+          'div',
+          { class: 'hypno-row' },
+          h('span', { class: 'hypno-name' }, name),
+          h(
+            'div',
+            { class: 'hypno-track' },
+            hours.map((t) => h('i', { class: 'hypno-hour', style: { left: at(t) } })),
+            s.stages
+              .filter((x) => SLEEP_ROW_OF[x.stage] === k)
+              .map((x) => h('i', { class: `hypno-bit sleep-${k}`, style: { left: at(x.start), width: at(s.start + (x.end - x.start)) }, title: `${name} ${span(x.start, x.end)} · ${minutes((x.end - x.start) / 60_000)}` })),
+          ),
         ),
       ),
     ),
+    h(
+      'div',
+      { class: 'hypno-axis' },
+      h('span', { style: { left: '0' } }, clock(s.start)),
+      hours.filter((t) => t - s.start > total * 0.14 && s.end - t > total * 0.14).map((t) => h('span', { class: 'mid', style: { left: at(t) } }, clock(t).replace(':00', ''))),
+      h('span', { style: { right: '0' } }, clock(s.end)),
+    ),
+  );
+}
+
+/** Everything the band knows about one night. */
+function sleepDetail(s) {
+  const inBed = s.inBedMin ?? (s.end - s.start) / 60_000;
+  const efficiency = s.asleepMin !== null && inBed > 0 ? Math.round((s.asleepMin / inBed) * 100) : null;
+  const stageMin = { deep: s.deepMin, rem: s.remMin, light: s.lightMin, awake: s.awakeMin };
+  const known = ['deep', 'rem', 'light', 'awake'].some((k) => stageMin[k] !== null);
+  const fact = (label, value, sub) => h('div', { class: 'sleep-fact' }, h('span', { class: 'label' }, label), h('b', {}, value), sub ? h('span', { class: 'sub' }, sub) : null);
+  const woke = s.awakenings !== null ? `${s.awakenings} time${s.awakenings === 1 ? '' : 's'}` : '—';
+  return h(
+    'div',
+    { class: 'sleep-detail' },
+    s.stages ? hypnogram(s) : null,
+    h(
+      'div',
+      { class: 'sleep-facts' },
+      fact('Asleep', minutes(s.asleepMin), span(s.start, s.end)),
+      fact('In bed', minutes(inBed), efficiency !== null ? `${efficiency}% of it asleep` : null),
+      fact('Fell asleep in', s.toFallAsleepMin !== null ? `${Math.round(s.toFallAsleepMin)} min` : '—', s.afterWakeMin ? `${Math.round(s.afterWakeMin)} min in bed after waking` : null),
+      fact('Woke up', woke, s.shortAwakenings ? `+ ${s.shortAwakenings} short stirring${s.shortAwakenings === 1 ? '' : 's'}` : null),
+      fact('Heart asleep', s.avgHr !== null ? `${Math.round(s.avgHr)} bpm` : '—', s.lowHr !== null ? `lowest ${Math.round(s.lowHr)} bpm` : 'no heart rate yet'),
+    ),
+    known
+      ? h(
+          'ul',
+          { class: 'list sleep-split' },
+          [['deep', 'Deep'], ['rem', 'REM'], ['light', 'Light'], ['awake', 'Awake']].map(([k, name]) => {
+            const m = stageMin[k];
+            const share = m !== null && inBed > 0 ? Math.round((m / inBed) * 100) : null;
+            return h(
+              'li',
+              {},
+              h('i', { class: `zone-swatch sleep-${k}` }),
+              h('span', { class: 'name' }, name),
+              h('div', { class: 'sleep-share' }, h('i', { class: `sleep-${k}`, style: { width: `${share ?? 0}%` } })),
+              h('span', { class: 'num' }, minutes(m)),
+              h('span', { class: 'num hint' }, share !== null ? `${share}%` : ''),
+            );
+          }),
+        )
+      : null,
+    s.processed ? null : h('p', { class: 'hint' }, 'The band is still working this night out; it may change a little.'),
+  );
+}
+
+function bandSleepCard(v) {
+  if (!v.sleep.length) return null;
+  return h(
+    'div',
+    { class: 'stack' },
+    v.sleep.map((s) => card(s.main ? 'Sleep from the band' : 'Nap from the band', s.main ? 'The night you woke from on this day.' : span(s.start, s.end), sleepDetail(s))),
   );
 }
 

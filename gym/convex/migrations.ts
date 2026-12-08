@@ -5,6 +5,7 @@ import { internalMutation } from './_generated/server';
 import { nextNum } from './lib/nums';
 import { MACHINE_SWAPS, STANDING_CALF_RAISE } from '../../tracker/src/machineSwap.ts';
 import { AFTER_STANDING_CALF, CALF_SUPERSET } from '../../tracker/src/calfWork.ts';
+import { BASE_DAY, FOOTBALL_DAY, FOOTBALL_DAY_NOTE, FOOTBALL_ORDER, isNew } from '../../tracker/src/footballWork.ts';
 
 /** Plans arrive: days from before them go into one plan, "Main plan", made active. */
 export const plansV1 = internalMutation({
@@ -98,6 +99,54 @@ export const calvesV1 = internalMutation({
         await ctx.db.insert('supersets', { num: group, dayNum: d.num, restSeconds: CALF_SUPERSET.restSeconds });
         // A superset either one was in before is left to the members still in it.
         for (const [k, r] of [a!, b!].entries()) await ctx.db.patch(ids[rows.indexOf(r)]!, { supersetNum: group, supersetOrder: k + 1 });
+      }
+    }
+    return { dryRun, changes };
+  },
+});
+
+/**
+ * Lower B · Football (tracker/src/footballWork.ts): in every plan with a day named Lower B,
+ * a new day after its others that stands in for Lower B (alternativeTo), so the rotation
+ * counts it as Lower B and never suggests it; you pick it on the day. Its lifts: the jumps
+ * and direction changes, then Lower B's deadlift, split squat, hip thrust and crunch copied
+ * (rest and goals too; history goes by name, so it's shared) with the football reps, a
+ * Cossack squat, Nordic curls and Copenhagen planks. Lower B and every other day stay as
+ * they are. dryRun reports the same without writing; running it again changes nothing.
+ *   npx convex run migrations:footballV1 '{"dryRun": true}'
+ */
+export const footballV1 = internalMutation({
+  args: { dryRun: v.boolean() },
+  handler: async (ctx, { dryRun }) => {
+    const same = (a: string, b: string) => a.toLowerCase() === b.toLowerCase();
+    const plans = await ctx.db.query('plans').collect();
+    const days = await ctx.db.query('planDays').collect();
+    const all = await ctx.db.query('planExercises').collect();
+    const changes: { plan: string; day: string; standsInFor: string; exercises: string[] }[] = [];
+    for (const p of [...plans].sort((a, b) => a.createdAt - b.createdAt)) {
+      const mine = days.filter((d) => d.planNum === p.num);
+      const base = mine.find((d) => same(d.name, BASE_DAY));
+      if (!base || mine.some((d) => same(d.name, FOOTBALL_DAY))) continue;
+      const lowerB = all.filter((e) => e.dayNum === base.num && e.active);
+      type Row = Pick<Doc<'planExercises'>, 'name' | 'aliases' | 'sets' | 'repMin' | 'repMax' | 'step' | 'laterSlot' | 'perHand' | 'bodyweight' | 'note' | 'restSeconds' | 'goals'> & { perSide: boolean };
+      const rows = FOOTBALL_ORDER.flatMap((e): Row[] => {
+        if (isNew(e)) return [{ ...e, aliases: [] as string[], perHand: false, perSide: false, goals: [] as Doc<'planExercises'>['goals'] }];
+        const from = lowerB.find((x) => same(x.name, e.name));
+        if (!from) return [];
+        const { _id, _creationTime, num: _num, dayNum: _day, position: _pos, supersetNum: _s, supersetOrder: _o, ...rest } = from;
+        return [{ ...rest, perSide: rest.perSide ?? false, repMin: e.repMin ?? rest.repMin, repMax: e.repMax ?? rest.repMax, note: e.note ?? rest.note }];
+      });
+      changes.push({ plan: p.name, day: FOOTBALL_DAY, standsInFor: base.name, exercises: rows.map((r) => `${r.name} ${r.sets}×${r.repMin === r.repMax ? r.repMin : `${r.repMin}–${r.repMax}`}`) });
+      if (dryRun) continue;
+      const dayNum = await nextNum(ctx);
+      await ctx.db.insert('planDays', {
+        num: dayNum, planNum: p.num, name: FOOTBALL_DAY, position: Math.max(0, ...mine.map((d) => d.position)) + 1, note: FOOTBALL_DAY_NOTE, alternativeTo: base.num,
+      });
+      for (const [i, r] of rows.entries()) {
+        await ctx.db.insert('planExercises', {
+          num: await nextNum(ctx), dayNum, position: i + 1, name: r.name, aliases: r.aliases, sets: r.sets, repMin: r.repMin, repMax: r.repMax, step: r.step,
+          laterSlot: r.laterSlot, perHand: r.perHand, perSide: r.perSide, bodyweight: r.bodyweight, note: r.note, active: true, restSeconds: r.restSeconds, goals: r.goals,
+        });
       }
     }
     return { dryRun, changes };

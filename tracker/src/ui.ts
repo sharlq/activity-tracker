@@ -29,6 +29,7 @@ import { EventReader } from './reader.ts';
 import { exerciseRoutes } from './uiExercise.ts';
 import { healthRoutes } from './uiHealth.ts';
 import { heartRoutes } from './uiHeart.ts';
+import type { SleepDetail } from './wearable.ts';
 import { trainingRoutes } from './uiTraining.ts';
 import { projectRoutes } from './uiProjects.ts';
 import { proposalRoutes } from './uiProposals.ts';
@@ -212,12 +213,18 @@ export interface DayView {
   /** What you wrote that you learned that day. */
   learned: Learning | null;
   sleep: Sleep;
+  /** The band's night you woke from that day, stage by stage, if it has one. */
+  bandSleep: SleepDetail | null;
   /** Focused time in each hour of the day, 0 to 23. */
   focusByHour: number[];
   focus: string[];
   distraction: string[];
   entryCategories: string[];
 }
+
+/** The night itself among the band's sleeps that day: the one it marks as main, else the longest. */
+const mainSleep = (sleeps: SleepDetail[]): SleepDetail | null =>
+  sleeps.find((s) => s.main) ?? sleeps.toSorted((a, b) => b.end - b.start - (a.end - a.start))[0] ?? null;
 
 export async function buildDay(
   deps: Pick<UiDeps, 'journal' | 'dbPath' | 'config'>,
@@ -292,6 +299,7 @@ export async function buildDay(
     checkins: deps.journal.checkins(date),
     learned: deps.journal.learning(date),
     sleep,
+    bandSleep: mainSleep(deps.journal.wearable.sleepDetails(date, date)),
     focusByHour,
     focus: categories.focus,
     distraction: categories.distraction,

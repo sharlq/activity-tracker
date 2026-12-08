@@ -10,7 +10,7 @@ import { addDays, GOOGLE_HEALTH_FILE, loadGoogleClient, loadToken, startConnect,
 import type { FiveZones, HrSeries } from './heartZones.ts';
 import { fiveZones, hrStats, MAX_HR_KEY, maxHrFrom, sliceSeries, zoneBpm } from './heartZones.ts';
 import type { Journal, Workout } from './journal.ts';
-import type { WearableDay, WearableSession, WearableSleep, WorkoutHeart, ZoneBounds } from './wearable.ts';
+import type { SleepDetail, WearableDay, WearableSession, WorkoutHeart, ZoneBounds } from './wearable.ts';
 import { overlapShare, ZONE_BOUNDS_KEY } from './wearable.ts';
 
 export interface FitbitConnection {
@@ -61,7 +61,8 @@ export interface HeartView {
   /** Each of the 7 days up to that day, oldest first, with what you ate for the balance. */
   week: HeartDay[];
   sessions: HeartSession[];
-  sleep: WearableSleep[];
+  /** The band's sleep you woke from that day, stage by stage, with your heart rate asleep. */
+  sleep: SleepDetail[];
   /** Workouts that day without a start time, so no heart rate can be read for them. */
   untimed: string[];
 }
@@ -162,7 +163,7 @@ export function buildHeart(journal: Journal, date: string, dir = dataDir()): Hea
     today: days.has(date) ? (week.at(-1) as HeartDay) : null,
     week,
     sessions,
-    sleep: journal.wearable.sleep(date, date),
+    sleep: journal.wearable.sleepDetails(date, date),
     untimed,
   };
 }
