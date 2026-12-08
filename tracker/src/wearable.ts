@@ -4,7 +4,7 @@
 // the window reads them through buildHeart.
 import type Database from 'better-sqlite3';
 import type { HrSeries } from './heartZones.ts';
-import { parseSeries } from './heartZones.ts';
+import { parseSeries, sliceSeries } from './heartZones.ts';
 
 /** Seconds in each heart-rate zone, as Google Health names them. */
 export interface Zones {
@@ -58,6 +58,31 @@ export interface WearableSleep {
   deepMin: number | null;
   remMin: number | null;
   main: boolean;
+  /** From going to bed to getting up (asleep and awake). */
+  inBedMin: number | null;
+  toFallAsleepMin: number | null;
+  afterWakeMin: number | null;
+  /** Times you woke up (the awake stages), and shorter stirrings the band counts apart. */
+  awakenings: number | null;
+  shortAwakenings: number | null;
+  /** The night stage by stage, in order; null when the band only knows asleep or not. */
+  stages: SleepStage[] | null;
+  /** The band has finished working the night out; until then it may still change. */
+  processed: boolean;
+}
+
+export const SLEEP_STAGES = ['awake', 'rem', 'light', 'deep', 'asleep', 'restless'] as const;
+export type SleepStageName = (typeof SLEEP_STAGES)[number];
+export interface SleepStage {
+  start: number;
+  end: number;
+  stage: SleepStageName;
+}
+
+/** The band's sleep with your heart rate while you slept, from the day's minute-by-minute series. */
+export interface SleepDetail extends WearableSleep {
+  avgHr: number | null;
+  lowHr: number | null;
 }
 
 /** Heart rate and calories over the time of one workout logged here. */
@@ -127,7 +152,29 @@ const sleepFrom = (r: Row): WearableSleep => ({
   deepMin: num(r['deep_min']),
   remMin: num(r['rem_min']),
   main: r['main'] === 1,
+  inBedMin: num(r['in_bed_min']),
+  toFallAsleepMin: num(r['to_fall_asleep_min']),
+  afterWakeMin: num(r['after_wake_min']),
+  awakenings: num(r['awakenings']),
+  shortAwakenings: num(r['short_awakenings']),
+  stages: parseStages(r['stages']),
+  processed: r['processed'] !== 0,
 });
+
+/** Stages are kept as [start, end, stage] triples. */
+function parseStages(text: unknown): SleepStage[] | null {
+  if (typeof text !== 'string') return null;
+  try {
+    const list = JSON.parse(text) as unknown;
+    if (!Array.isArray(list)) return null;
+    return list
+      .filter((x): x is [number, number, SleepStageName] => Array.isArray(x) && typeof x[0] === 'number' && typeof x[1] === 'number' && SLEEP_STAGES.includes(x[2]))
+      .map(([start, end, stage]) => ({ start, end, stage }));
+  } catch {
+    return null;
+  }
+}
+const stagesParam = (stages: SleepStage[] | null) => (stages ? JSON.stringify(stages.map((x) => [x.start, x.end, x.stage])) : null);
 
 const heartFrom = (r: Row): WorkoutHeart => ({
   workoutId: r['workout_id'] as number,
@@ -188,12 +235,55 @@ export class WearableStore {
   /** The band's sleep that ended on these days, replacing what was saved for them. */
   replaceSleep(from: string, to: string, sleeps: readonly WearableSleep[], now = Date.now()): void {
     const insert = this.db.prepare(`
-      INSERT OR REPLACE INTO wearable_sleep (id, day, start_ms, end_ms, asleep_min, awake_min, light_min, deep_min, rem_min, main, updated_ms)
-      VALUES (@id, @day, @start, @end, @asleepMin, @awakeMin, @lightMin, @deepMin, @remMin, @main, @now)`);
+      INSERT OR REPLACE INTO wearable_sleep (id, day, start_ms, end_ms, asleep_min, awake_min, light_min, deep_min, rem_min, main,
+        in_bed_min, to_fall_asleep_min, after_wake_min, awakenings, short_awakenings, stages, processed, updated_ms)
+      VALUES (@id, @day, @start, @end, @asleepMin, @awakeMin, @lightMin, @deepMin, @remMin, @main,
+        @inBedMin, @toFallAsleepMin, @afterWakeMin, @awakenings, @shortAwakenings, @stages, @processed, @now)`);
     this.db.transaction(() => {
       this.db.prepare('DELETE FROM wearable_sleep WHERE day BETWEEN ? AND ?').run(from, to);
-      for (const s of sleeps) insert.run({ ...s, main: s.main ? 1 : 0, now });
+      for (const s of sleeps) insert.run({ ...s, main: s.main ? 1 : 0, stages: stagesParam(s.stages), processed: s.processed ? 1 : 0, now });
     })();
+  }
+
+  /**
+   * Logs each finished night (and nap) from the band as a Sleep entry, so the day's sleep and
+   * timeline have it without you logging it. Each is logged once: a night you already logged
+   * yourself is left alone, and one you delete stays deleted. If the band later moves the
+   * times, the entry moves with it, unless you changed the entry. Returns how many it logged.
+   */
+  logSleepEntries(sleeps: readonly WearableSleep[], now = Date.now()): number {
+    const seen = this.db.prepare('SELECT entry_id, start_ms, end_ms FROM wearable_sleep_logged WHERE sleep_id = ?');
+    const mark = this.db.prepare('INSERT OR REPLACE INTO wearable_sleep_logged (sleep_id, entry_id, start_ms, end_ms, logged_ms) VALUES (?, ?, ?, ?, ?)');
+    const yours = this.db.prepare("SELECT 1 FROM entries WHERE category = 'sleep' AND start_ms < ? AND end_ms > ? LIMIT 1");
+    const entry = this.db.prepare('SELECT start_ms, end_ms, category FROM entries WHERE id = ?');
+    const add = this.db.prepare("INSERT INTO entries (start_ms, end_ms, label, category, created_ms) VALUES (?, ?, 'Sleep', 'sleep', ?)");
+    const move = this.db.prepare('UPDATE entries SET start_ms = ?, end_ms = ? WHERE id = ?');
+    let logged = 0;
+    this.db.transaction(() => {
+      for (const s of sleeps) {
+        if (!s.processed || s.end > now || s.end <= s.start) continue;
+        const before = seen.get(s.id) as Row | undefined;
+        if (before) {
+          const id = before['entry_id'] as number | null;
+          if (id === null || (before['start_ms'] === s.start && before['end_ms'] === s.end)) continue;
+          const e = entry.get(id) as Row | undefined;
+          // Moved only while it's still what رقيب logged.
+          if (e && e['category'] === 'sleep' && e['start_ms'] === before['start_ms'] && e['end_ms'] === before['end_ms']) {
+            move.run(s.start, s.end, id);
+            mark.run(s.id, id, s.start, s.end, now);
+          }
+          continue;
+        }
+        if (yours.get(s.end, s.start)) {
+          mark.run(s.id, null, s.start, s.end, now);
+          continue;
+        }
+        const { lastInsertRowid } = add.run(s.start, s.end, now);
+        mark.run(s.id, Number(lastInsertRowid), s.start, s.end, now);
+        logged++;
+      }
+    })();
+    return logged;
   }
 
   saveWorkoutHeart(h: WorkoutHeart, now = Date.now()): void {
@@ -239,11 +329,34 @@ export class WearableStore {
     return (this.db.prepare('SELECT * FROM wearable_sleep WHERE day BETWEEN ? AND ? ORDER BY start_ms').all(from, to) as Row[]).map(sleepFrom);
   }
 
+  /** The band's sleep that ended on these days, with your heart rate while asleep. */
+  sleepDetails(from: string, to: string): SleepDetail[] {
+    const sleeps = this.sleep(from, to);
+    if (!sleeps.length) return [];
+    // A night starts the evening before, so the day before's heart rate is needed too.
+    const series = new Map(this.days(shiftDay(from, -1), to).map((d) => [d.day, d.series ?? null]));
+    return sleeps.map((s) => {
+      const bpm: number[] = [];
+      for (const day of [shiftDay(s.day, -1), s.day]) {
+        const all = series.get(day);
+        if (all) for (const b of sliceSeries(all, s.start, s.end).bpm) if (b !== null) bpm.push(b);
+      }
+      return { ...s, avgHr: bpm.length ? bpm.reduce((a, b) => a + b, 0) / bpm.length : null, lowHr: bpm.length ? Math.min(...bpm) : null };
+    });
+  }
+
   /** Heart readings for workouts on these days, by workout id. */
   workoutHearts(from: string, to: string): Map<number, WorkoutHeart> {
     const rows = this.db.prepare('SELECT h.* FROM workout_heart h JOIN workouts w ON w.id = h.workout_id WHERE w.day BETWEEN ? AND ?').all(from, to) as Row[];
     return new Map(rows.map((r) => [r['workout_id'] as number, heartFrom(r)]));
   }
+}
+
+/** 2026-12-08 → 2026-12-07 for -1. */
+function shiftDay(day: string, n: number): string {
+  const [y, m, d] = day.split('-').map(Number) as [number, number, number];
+  const t = new Date(Date.UTC(y, m - 1, d + n));
+  return t.toISOString().slice(0, 10);
 }
 
 /** How much of two spans overlap, as a share of the shorter one (0–1). */

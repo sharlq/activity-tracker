@@ -25,7 +25,7 @@ Check every one before you send a proposal, and again after any change the user 
 
 - **Worry slot and evening check-in, 22:00–22:20, every day** (`other`). It's their own habit.
 - **Bed by 00:15 before a work day**: a `23:45–00:15` "Wind down for bed" block (`sleep routine`) on Sunday to Thursday nights. They've been going to bed around 01:00, so move it earlier gradually, not all at once.
-- **Gym: a 4-day split** (Upper A, Lower A, Upper B, Lower B; `plan overview` lists them). Sessions are 75 minutes, at 17:30 on job days or in the afternoon on weekends. Keep at least a day between two leg days, and count Wednesday football as one. A week that fits all the rules: Mon Lower A, Wed football, Thu Upper A, Sat Lower B, Sun Upper B. If four sessions don't fit, say so and propose three.
+- **Gym: a 4-day split** (Upper A, Lower A, Upper B, Lower B; `plan overview` lists them). Sessions are 75 minutes, at 17:30 on job days or in the afternoon on weekends. Keep at least a day between two leg days, and count Wednesday football as one. Their chosen week (Nov 2026): Mon Lower B, Tue Upper A, Wed football, Thu Upper B, Sat Lower A, Fri and Sun no gym. Lower B sits on Monday so legs are fresh for Wednesday; keep Tuesday free of leg work. The plan also has *Lower B · Football* (jumps, Nordics, Copenhagen planks), an option they can pick in Lower B's place; label the Monday block "Gym: Lower B" unless they say they're doing the football version. If four sessions don't fit, say so and propose three.
 - **One focused project block per evening**, about 90 minutes, two at most. Their focus has been about 2h a day lately, so a plan that asks for much more won't hold.
 - Leave at least one evening free, and don't fill every weekend hour.
 

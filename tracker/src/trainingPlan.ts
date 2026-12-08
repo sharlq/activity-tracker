@@ -161,9 +161,18 @@ export function todayView(journal: TrainingSource, date: string, dayId: number):
   };
 }
 
-/** The plan day to do next: the one after the last one logged, else the first. */
+/**
+ * The plan day to do next: the one after the last one logged, else the first. A day done in
+ * another's place counts as that day, and is never the one suggested.
+ */
 export function nextPlanDay(journal: TrainingSource): number | null {
-  const days = journal.planDays();
+  const all = journal.planDays();
+  const ids = new Set(all.map((d) => d.id));
+  const baseOf = (id: number) => {
+    const alt = all.find((d) => d.id === id)?.alternativeTo;
+    return alt != null && ids.has(alt) ? alt : id;
+  };
+  const days = all.filter((d) => baseOf(d.id) === d.id);
   if (!days.length) return null;
   const { states } = planStates(journal, '9999-12-31');
   const last = states
@@ -171,7 +180,7 @@ export function nextPlanDay(journal: TrainingSource): number | null {
     .sort((a, b) => a.day.localeCompare(b.day) || a.workoutId - b.workoutId)
     .at(-1);
   if (!last) return (days[0] as PlanDay).id;
-  const i = days.findIndex((d) => d.id === last.planDayId);
+  const i = days.findIndex((d) => d.id === baseOf(last.planDayId as number));
   return (days[(i + 1) % days.length] as PlanDay).id;
 }
 

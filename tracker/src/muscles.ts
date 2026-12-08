@@ -27,18 +27,23 @@ const W = (main: Muscle[], helps: Muscle[] = []): Works => ({ main, helps });
 
 /** First match wins, so the more specific names come first (leg curl before curl, reverse fly before fly). */
 const RULES: [RegExp, Works][] = [
+  // Jumps, hops and sprints train speed and landing, not muscle size: no sets counted.
+  [/snap-?down|\bbounds?\b|\bhops?\b|sprint|jump/, W([])],
   [/leg curl|hamstring curl|nordic/, W(['Hamstrings'])],
   [/leg extension/, W(['Quads'])],
   [/calf/, W(['Calves'])],
   // Tibialis anterior, the front of the shin: toes pulled up toward the shin.
   [/tibialis|tib raise|toe raise/, W(['Tibialis'])],
   [/adduct/, W(['Adductors'])],
+  [/copenhagen/, W(['Adductors'], ['Abs'])],
   [/abduct|kickback|glute bridge|hip thrust/, W(['Glutes'], ['Hamstrings'])],
   [/romanian|rdl|stiff[- ]leg|good morning/, W(['Hamstrings', 'Glutes'], ['Lower back'])],
   [/deadlift/, W(['Glutes', 'Hamstrings', 'Lower back'], ['Quads', 'Traps'])],
+  [/cossack|lateral lunge|side lunge/, W(['Quads', 'Adductors'], ['Glutes'])],
   [/split squat|lunge|step[- ]up/, W(['Quads', 'Glutes'], ['Adductors'])],
   [/squat|leg press|hack/, W(['Quads'], ['Glutes', 'Adductors'])],
   [/back extension|hyperextension/, W(['Lower back'], ['Glutes', 'Hamstrings'])],
+  [/side plank/, W(['Abs'], ['Glutes'])],
   [/crunch|sit-?up|leg raise|knee raise|plank|ab wheel|rollout|\babs?\b|wood ?chop|pallof/, W(['Abs'])],
   [/shrug/, W(['Traps'])],
   [/reverse fly|rear delt|face pull|\bt raise|y raise/, W(['Rear delts'], ['Upper back'])],

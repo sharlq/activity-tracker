@@ -73,9 +73,10 @@ describe('training plan routes in the window', () => {
 
   it('seeds the plan, suggests from history, and gives a verdict as sets are logged', async () => {
     const plan = (await call('/training/plan')).json;
-    assert.deepEqual(plan.days.map((d: { name: string }) => d.name), ['Upper A', 'Lower A', 'Upper B', 'Lower B']);
-    // 28 seeded, plus the seated calf machine and the tibialis raise (calfWork.ts).
-    assert.equal(plan.exercises.length, 30);
+    assert.deepEqual(plan.days.map((d: { name: string }) => d.name), ['Upper A', 'Lower A', 'Upper B', 'Lower B', 'Lower B · Football']);
+    // 28 seeded, plus the seated calf machine and the tibialis raise (calfWork.ts), plus the
+    // football day's 12 (footballWork.ts).
+    assert.equal(plan.exercises.length, 42);
     const squat = plan.exercises.find((e: { exercise: { name: string } }) => e.exercise.name === 'Barbell Squat');
     assert.equal(squat.suggestedLabel, '85 kg');
     assert.deepEqual(squat.exercise.goals.map((g: { weight: number }) => g.weight), [85, 90, 95, 100, 102.5]);

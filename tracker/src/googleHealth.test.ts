@@ -190,6 +190,11 @@ test('syncGoogleHealth: saves days, sessions, sleep, zone bounds and each workou
     assert.deepEqual(day, { day: '2026-11-25', totalKcal: 2650, activeKcal: 780, steps: 9120, restingHr: 58, hrvMs: 47.2, zones: { light: 3000, moderate: 1500, vigorous: 0, peak: 0 } });
     assert.deepEqual(j.get(ZONE_BOUNDS_KEY), { moderate: { min: 113, max: 137 } });
     assert.equal(j.wearable.sleep('2026-11-25', '2026-11-25')[0]?.asleepMin, 390);
+    // The night went into the day as a Sleep entry on its own.
+    assert.deepEqual(
+      j.entriesBetween(new Date(2026, 10, 24).getTime(), now).filter((e) => e.category === 'sleep').map((e) => [e.start, e.end, e.label]),
+      [[new Date(2026, 10, 24, 23, 0).getTime(), new Date(2026, 10, 25, 6, 0).getTime(), 'Sleep']],
+    );
     const heart = j.wearable.workoutHearts('2026-11-25', '2026-11-25').get(gym.id);
     assert.deepEqual([heart?.avgHr, heart?.maxHr, heart?.totalKcal, heart?.zones?.vigorous], [121, 163, 410, 600]);
 
@@ -236,6 +241,91 @@ test('one part failing leaves the rest saved, and says which', async () => {
     assert.equal(j.wearable.days('2026-11-25', '2026-11-25')[0]?.steps, 500);
     j.close();
   } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+const NIGHT = {
+  dataPointName: 'users/1/dataTypes/sleep/dataPoints/9',
+  sleep: {
+    interval: { startTime: '2026-12-07T23:40:00Z', endTime: '2026-12-08T05:39:00Z' },
+    type: 'STAGES',
+    stages: [
+      { startTime: '2026-12-07T23:46:00Z', endTime: '2026-12-08T00:08:00Z', type: 'LIGHT' },
+      { startTime: '2026-12-07T23:40:00Z', endTime: '2026-12-07T23:46:00Z', type: 'AWAKE' },
+      { startTime: '2026-12-08T00:08:00Z', endTime: '2026-12-08T00:23:00Z', type: 'DEEP' },
+      { startTime: '2026-12-08T00:23:00Z', endTime: '2026-12-08T05:39:00Z', type: 'REM' },
+      { startTime: '2026-12-08T01:00:00Z', endTime: '2026-12-08T01:00:00Z', type: 'LIGHT' },
+    ],
+    metadata: { stagesStatus: 'SUCCEEDED', processed: true, mainSleep: true },
+    summary: {
+      minutesInSleepPeriod: '359', minutesAfterWakeUp: '0', minutesToFallAsleep: '4', minutesAsleep: '350', minutesAwake: '9',
+      stagesSummary: [{ type: 'AWAKE', minutes: '9', count: '2' }, { type: 'LIGHT', minutes: '198', count: '10' }, { type: 'DEEP', minutes: '52', count: '3' }, { type: 'REM', minutes: '100', count: '7' }],
+    },
+    shortAwakenings: [{ startTime: '2026-12-07T23:59:00Z', endTime: '2026-12-08T00:00:00Z', type: 'LIGHT' }, { startTime: '2026-12-08T02:24:00Z', endTime: '2026-12-08T02:25:00Z', type: 'LIGHT' }],
+  },
+};
+
+test('parseSleep: the whole night, stage by stage, in order', () => {
+  const s = parseSleep(NIGHT);
+  assert.ok(s);
+  assert.deepEqual([s.inBedMin, s.asleepMin, s.toFallAsleepMin, s.afterWakeMin, s.awakenings, s.shortAwakenings, s.deepMin, s.remMin, s.lightMin, s.processed], [359, 350, 4, 0, 2, 2, 52, 100, 198, true]);
+  // Sorted, and the empty stage dropped.
+  assert.deepEqual(s.stages?.map((x) => x.stage), ['awake', 'light', 'deep', 'rem']);
+  assert.equal(s.stages?.[0]?.start, Date.parse('2026-12-07T23:40:00Z'));
+  // Still being worked out: kept, but marked.
+  assert.equal(parseSleep({ ...NIGHT, sleep: { ...NIGHT.sleep, metadata: { processed: false } } })?.processed, false);
+});
+
+test("the band's nights are logged as Sleep once, never over yours, and kept with their stages and heart rate", () => {
+  const dir = folder();
+  const j = new Journal(join(dir, 'data.db'));
+  try {
+    const night = parseSleep(NIGHT);
+    assert.ok(night);
+    const now = night.end + 3600_000;
+    // The heart rate a minute at a time, 60 bpm through the night, 50 in its last minute; 90 by day.
+    const startOf = (day: string) => new Date(`${day}T00:00:00`).getTime();
+    const bpmAt = (t: number) => (t >= night.start && t < night.end ? (t >= night.end - 60_000 ? 50 : 60) : 90);
+    const series = (day: string) => ({ start: startOf(day), step: 60, bpm: Array.from({ length: 1440 }, (_, i) => bpmAt(startOf(day) + i * 60_000)) });
+    j.wearable.saveDays([
+      { day: '2026-12-07', totalKcal: null, activeKcal: null, steps: null, restingHr: null, hrvMs: null, zones: null, series: series('2026-12-07') },
+      { day: '2026-12-08', totalKcal: null, activeKcal: null, steps: null, restingHr: null, hrvMs: null, zones: null, series: series('2026-12-08') },
+    ]);
+    j.wearable.replaceSleep(night.day, night.day, [night], now);
+    const [kept] = j.wearable.sleepDetails(night.day, night.day);
+    assert.deepEqual(kept?.stages, night.stages);
+    assert.deepEqual([kept?.inBedMin, kept?.awakenings, kept?.processed], [359, 2, true]);
+    assert.equal(kept?.lowHr, 50);
+    assert.ok(kept?.avgHr !== null && kept!.avgHr! > 59 && kept!.avgHr! < 60);
+
+    const sleeps = () => j.entriesBetween(night.start - 86_400_000, now + 3 * 86_400_000).filter((e) => e.category === 'sleep');
+    // Not yet worked out: not logged.
+    assert.equal(j.wearable.logSleepEntries([{ ...night, processed: false }], now), 0);
+    assert.equal(j.wearable.logSleepEntries([night], now), 1);
+    assert.equal(j.wearable.logSleepEntries([night], now), 0);
+    assert.deepEqual(sleeps().map((e) => [e.start, e.end]), [[night.start, night.end]]);
+
+    // The band moves the night: the entry follows it.
+    const later = { ...night, end: night.end + 600_000 };
+    j.wearable.logSleepEntries([later], now + 600_000);
+    assert.deepEqual(sleeps().map((e) => [e.start, e.end]), [[night.start, later.end]]);
+    // You change it: the band leaves it be. You delete it: it stays deleted.
+    const id = sleeps()[0]!.id;
+    j.updateEntry(id, { start: night.start - 1800_000, end: later.end, label: 'Sleep', category: 'sleep' });
+    j.wearable.logSleepEntries([{ ...later, end: later.end + 60_000 }], now + 3600_000);
+    assert.equal(sleeps()[0]?.start, night.start - 1800_000);
+    j.deleteEntry(id);
+    j.wearable.logSleepEntries([later], now + 3600_000);
+    assert.equal(sleeps().length, 0);
+
+    // A night you already logged yourself isn't logged again.
+    const other = { ...night, id: 'n2', start: night.start + 86_400_000, end: night.end + 86_400_000 };
+    j.addEntry({ start: other.start + 900_000, end: other.end, label: 'Slept', category: 'sleep' });
+    assert.equal(j.wearable.logSleepEntries([other], other.end + 60_000), 0);
+    assert.deepEqual(sleeps().map((e) => e.label), ['Slept']);
+  } finally {
+    j.close();
     rmSync(dir, { recursive: true, force: true });
   }
 });

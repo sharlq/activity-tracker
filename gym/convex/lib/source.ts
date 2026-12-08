@@ -47,7 +47,7 @@ export const planOfDay = (data: Pick<Loaded, 'plans' | 'days'>, dayNum: number |
   return day ? (data.plans.find((p) => p.num === day.planNum) ?? null) : null;
 };
 
-export const planDayOf = (d: Doc<'planDays'>): PlanDay => ({ id: d.num, name: d.name, position: d.position, note: d.note });
+export const planDayOf = (d: Doc<'planDays'>): PlanDay => ({ id: d.num, name: d.name, position: d.position, note: d.note, alternativeTo: d.alternativeTo ?? null });
 
 export const planExerciseOf = (e: Doc<'planExercises'>): PlanExercise => ({
   id: e.num, dayId: e.dayNum, position: e.position, name: e.name, aliases: e.aliases, sets: e.sets, repMin: e.repMin, repMax: e.repMax,

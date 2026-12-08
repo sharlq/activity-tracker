@@ -13,6 +13,7 @@ import type * as lib_nums from "../lib/nums.js";
 import type * as lib_planView from "../lib/planView.js";
 import type * as lib_source from "../lib/source.js";
 import type * as lib_summary from "../lib/summary.js";
+import type * as lib_supersets from "../lib/supersets.js";
 import type * as migrations from "../migrations.js";
 import type * as plans from "../plans.js";
 import type * as strength from "../strength.js";
@@ -31,6 +32,7 @@ declare const fullApi: ApiFromModules<{
   "lib/planView": typeof lib_planView;
   "lib/source": typeof lib_source;
   "lib/summary": typeof lib_summary;
+  "lib/supersets": typeof lib_supersets;
   migrations: typeof migrations;
   plans: typeof plans;
   strength: typeof strength;

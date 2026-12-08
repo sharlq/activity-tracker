@@ -92,7 +92,7 @@ export const supersetFields = {
 export default defineSchema({
   /** Plans, each with its own days; the active one is what "today" follows. */
   plans: defineTable({ num: v.number(), name: v.string(), note: nullable(v.string()), active: v.boolean(), createdAt: v.number() }).index('by_num', ['num']),
-  planDays: defineTable({ num: v.number(), planNum: v.number(), name: v.string(), position: v.number(), note: nullable(v.string()) }).index('by_num', ['num']).index('by_plan', ['planNum']),
+  planDays: defineTable({ num: v.number(), planNum: v.number(), name: v.string(), position: v.number(), note: nullable(v.string()), alternativeTo: v.optional(v.number()) }).index('by_num', ['num']).index('by_plan', ['planNum']),
   planExercises: defineTable(planExerciseFields).index('by_num', ['num']),
   supersets: defineTable(supersetFields).index('by_num', ['num']).index('by_day', ['dayNum']),
   workouts: defineTable(workoutFields).index('by_num', ['num']).index('by_day', ['day']).index('by_updated', ['updatedAt']),

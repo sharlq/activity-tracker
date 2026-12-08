@@ -4,6 +4,7 @@ import Database from 'better-sqlite3';
 import type { Activity, Op, OpenEvent, WindowInfo } from './merger.ts';
 import { MACHINE_SWAPS, STANDING_CALF_RAISE, machineSwapSql } from './machineSwap.ts';
 import { calfWorkSql } from './calfWork.ts';
+import { footballWorkSql } from './footballWork.ts';
 import { seedSql } from './trainingSeed.ts';
 
 const MIGRATIONS: string[] = [
@@ -462,6 +463,35 @@ const MIGRATIONS: string[] = [
   ALTER TABLE wearable_days ADD COLUMN hr_series TEXT;
   ALTER TABLE wearable_sessions ADD COLUMN hr_series TEXT;
   ALTER TABLE workout_heart ADD COLUMN hr_series TEXT;
+  `,
+  // Was: Lower B reshaped for football, and a side plank on Lower A (Nov 30). Replaced by
+  // the football day as its own option, at the end of the list (footballWork.ts).
+  '',
+  // The band's whole night: time in bed, falling asleep, waking, and each stage in order. And
+  // which nights رقيب has logged as Sleep entries itself, so each is logged once (wearable.ts).
+  `
+  ALTER TABLE wearable_sleep ADD COLUMN in_bed_min REAL;
+  ALTER TABLE wearable_sleep ADD COLUMN to_fall_asleep_min REAL;
+  ALTER TABLE wearable_sleep ADD COLUMN after_wake_min REAL;
+  ALTER TABLE wearable_sleep ADD COLUMN awakenings INTEGER;
+  ALTER TABLE wearable_sleep ADD COLUMN short_awakenings INTEGER;
+  ALTER TABLE wearable_sleep ADD COLUMN stages TEXT;
+  ALTER TABLE wearable_sleep ADD COLUMN processed INTEGER NOT NULL DEFAULT 1;
+
+  CREATE TABLE wearable_sleep_logged (
+    sleep_id  TEXT PRIMARY KEY,
+    entry_id  INTEGER,
+    start_ms  INTEGER NOT NULL,
+    end_ms    INTEGER NOT NULL,
+    logged_ms INTEGER NOT NULL
+  );
+  `,
+  // A plan day can stand in for another (Lower B · Football for Lower B): the rotation counts
+  // it as that day and never suggests it. The football day itself, with Lower A and Lower B
+  // as they were before Nov 30 (footballWork.ts).
+  `
+  ALTER TABLE plan_days ADD COLUMN alternative_to INTEGER REFERENCES plan_days (id);
+  ${footballWorkSql(Date.now())}
   `,
 ];
 

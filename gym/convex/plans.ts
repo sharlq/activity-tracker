@@ -128,9 +128,11 @@ export const createPlan = mutation({
     await ctx.db.insert('plans', { num, name: name(title, 'Plan name'), note: null, active: first, createdAt: Date.now() });
     if (copyFrom !== undefined) {
       await planByNum(ctx, copyFrom);
-      for (const d of await daysOf(ctx, copyFrom)) {
+      const copied = new Map<number, { id: Doc<'planDays'>['_id']; num: number }>();
+      const from = await daysOf(ctx, copyFrom);
+      for (const d of from) {
         const dayNum = await nextNum(ctx);
-        await ctx.db.insert('planDays', { num: dayNum, planNum: num, name: d.name, position: d.position, note: d.note });
+        copied.set(d.num, { id: await ctx.db.insert('planDays', { num: dayNum, planNum: num, name: d.name, position: d.position, note: d.note }), num: dayNum });
         // Supersets come too, as new ones on the new day.
         const groups = new Map<number, number>();
         for (const g of await supersetsOf(ctx, d.num)) {
@@ -144,6 +146,11 @@ export const createPlan = mutation({
           const group = supersetNum === undefined ? undefined : groups.get(supersetNum);
           await ctx.db.insert('planExercises', { ...rest, num: await nextNum(ctx), dayNum, ...(group !== undefined ? { supersetNum: group, supersetOrder } : {}) });
         }
+      }
+      // A day done in another's place keeps standing in for that day's copy.
+      for (const d of from) {
+        const base = d.alternativeTo === undefined ? undefined : copied.get(d.alternativeTo);
+        if (base) await ctx.db.patch(copied.get(d.num)!.id, { alternativeTo: base.num });
       }
     }
     return num;
