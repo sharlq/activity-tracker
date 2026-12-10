@@ -266,6 +266,8 @@ function settingsJournal(db: Database.Database, now: number) {
     const setSetting = db.prepare('INSERT OR REPLACE INTO settings (key, value) VALUES (?, ?)');
     const same = db.prepare('SELECT 1 FROM entries WHERE start_ms = ? AND end_ms = ? AND label = ? LIMIT 1');
     const add = db.prepare('INSERT INTO entries (start_ms, end_ms, label, category, created_ms) VALUES (?, ?, ?, ?, ?)');
+    const justBefore = db.prepare('SELECT id, end_ms FROM entries WHERE label = ? AND end_ms <= ? AND end_ms >= ? AND start_ms < ? ORDER BY end_ms DESC LIMIT 1');
+    const stretch = db.prepare('UPDATE entries SET end_ms = ? WHERE id = ?');
     const journal = {
       get(key: string): unknown {
         const row = getSetting.get(key) as { value: string } | undefined;
@@ -278,6 +280,12 @@ function settingsJournal(db: Database.Database, now: number) {
       set: (key: string, value: unknown) => void setSetting.run(key, JSON.stringify(value)),
       addEntry(e: { start: number; end: number; label: string; category: string | null }, at = now) {
         if (!same.get(e.start, e.end, e.label)) add.run(e.start, e.end, e.label, e.category, at);
+      },
+      joinEntry(label: string, start: number, end: number, gapMs: number): boolean {
+        const row = justBefore.get(label, start, start - gapMs, start) as { id: number; end_ms: number } | undefined;
+        if (!row) return false;
+        if (end > row.end_ms) stretch.run(end, row.id);
+        return true;
       },
     };
     return journal;

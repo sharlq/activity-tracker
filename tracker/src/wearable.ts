@@ -286,6 +286,60 @@ export class WearableStore {
     return logged;
   }
 
+  /**
+   * Logs each finished band session that isn't gym work (a walk, football, a run…) as a workout
+   * and an exercise time slot tied to it, so Today and the training list have it without you
+   * logging it. Weights and strength are left to the gym app. Each is logged once: one you already
+   * logged yourself (an exercise slot or a workout over that time) is left alone, and one you
+   * delete stays deleted. If the band later moves the times, both move with it, unless you changed
+   * the slot. Returns how many it logged.
+   */
+  logSessionWorkouts(sessions: readonly WearableSession[], now = Date.now()): number {
+    const seen = this.db.prepare('SELECT workout_id, entry_id, start_ms, end_ms FROM wearable_session_logged WHERE session_id = ?');
+    const mark = this.db.prepare('INSERT OR REPLACE INTO wearable_session_logged (session_id, workout_id, entry_id, start_ms, end_ms, logged_ms) VALUES (?, ?, ?, ?, ?, ?)');
+    const slotByHand = this.db.prepare("SELECT 1 FROM entries WHERE category = 'exercise' AND start_ms < ? AND end_ms > ? LIMIT 1");
+    const workoutThen = this.db.prepare('SELECT 1 FROM workouts WHERE start_ms IS NOT NULL AND minutes > 0 AND start_ms < ? AND start_ms + minutes * 60000 > ? LIMIT 1');
+    const entry = this.db.prepare('SELECT start_ms, end_ms FROM entries WHERE id = ?');
+    // Below the gym app's ids, so a phone workout never lands on one of these.
+    const addWorkout = this.db.prepare(`INSERT INTO workouts (id, day, start_ms, name, kind, minutes, calories, note, source, external_id, created_ms)
+      VALUES ((SELECT COALESCE(MAX(id), 0) + 1 FROM workouts WHERE id < ${GYM_IDS_FROM}), ?, ?, ?, ?, ?, ?, NULL, 'band', ?, ?)`);
+    const moveWorkout = this.db.prepare('UPDATE workouts SET day = ?, start_ms = ?, minutes = ?, calories = COALESCE(?, calories) WHERE id = ?');
+    const addSlot = this.db.prepare("INSERT INTO entries (start_ms, end_ms, label, category, created_ms, workout_id) VALUES (?, ?, ?, 'exercise', ?, ?)");
+    const moveSlot = this.db.prepare('UPDATE entries SET start_ms = ?, end_ms = ? WHERE id = ?');
+    let logged = 0;
+    this.db.transaction(() => {
+      for (const s of sessions) {
+        if (s.end > now || s.end <= s.start || isGymWork(s)) continue;
+        const minutes = Math.round((s.end - s.start) / 60_000);
+        const before = seen.get(s.id) as Row | undefined;
+        if (before) {
+          if (before['start_ms'] === s.start && before['end_ms'] === s.end) continue;
+          const workoutId = before['workout_id'] as number | null;
+          const entryId = before['entry_id'] as number | null;
+          if (workoutId === null) continue;
+          const e = entryId === null ? undefined : (entry.get(entryId) as Row | undefined);
+          // Moved only while the slot is still what رقيب logged.
+          if (e && e['start_ms'] === before['start_ms'] && e['end_ms'] === before['end_ms']) {
+            moveSlot.run(s.start, s.end, entryId);
+            moveWorkout.run(s.day, s.start, minutes, s.kcal, workoutId);
+            mark.run(s.id, workoutId, entryId, s.start, s.end, now);
+          }
+          continue;
+        }
+        if (slotByHand.get(s.end, s.start) || workoutThen.get(s.end, s.start)) {
+          mark.run(s.id, null, null, s.start, s.end, now);
+          continue;
+        }
+        const name = sessionName(s);
+        const { lastInsertRowid: workoutId } = addWorkout.run(s.day, s.start, name, kindOfSession(s), minutes, s.kcal, s.id, now);
+        const { lastInsertRowid: entryId } = addSlot.run(s.start, s.end, name, now, Number(workoutId));
+        mark.run(s.id, Number(workoutId), Number(entryId), s.start, s.end, now);
+        logged++;
+      }
+    })();
+    return logged;
+  }
+
   saveWorkoutHeart(h: WorkoutHeart, now = Date.now()): void {
     this.db
       .prepare(`
@@ -296,7 +350,7 @@ export class WearableStore {
 
   /** Workouts on these days with a start and minutes: what the band's heart rate is read over. */
   timedWorkouts(from: string, to: string): TimedWorkout[] {
-    return (this.db.prepare('SELECT id, day, start_ms, minutes FROM workouts WHERE day BETWEEN ? AND ? AND start_ms IS NOT NULL AND minutes > 0 ORDER BY start_ms').all(from, to) as Row[]).map((r) => ({
+    return (this.db.prepare("SELECT id, day, start_ms, minutes FROM workouts WHERE day BETWEEN ? AND ? AND start_ms IS NOT NULL AND minutes > 0 AND source != 'band' ORDER BY start_ms").all(from, to) as Row[]).map((r) => ({
       id: r['id'] as number,
       day: r['day'] as string,
       start: r['start_ms'] as number,
@@ -350,6 +404,31 @@ export class WearableStore {
     const rows = this.db.prepare('SELECT h.* FROM workout_heart h JOIN workouts w ON w.id = h.workout_id WHERE w.day BETWEEN ? AND ?').all(from, to) as Row[];
     return new Map(rows.map((r) => [r['workout_id'] as number, heartFrom(r)]));
   }
+}
+
+/** The gym app's workout ids start here (gymSync.ts GYM_FIRST_NUM). */
+const GYM_IDS_FROM = 100_000_000;
+
+const textOf = (s: WearableSession) => `${s.type ?? ''} ${s.name ?? ''}`.toUpperCase();
+
+/** Weights and strength: the gym app logs those, so the band's copy isn't logged again. */
+export const isGymWork = (s: WearableSession): boolean => /WEIGHT|STRENGTH|LIFT|GYM|CROSSFIT|CIRCUIT|CALISTHENIC|RESISTANCE/.test(textOf(s));
+
+/** The workout kind a band session counts as. */
+export function kindOfSession(s: WearableSession): 'walk' | 'run' | 'cycle' | 'swim' | 'sport' | 'other' {
+  const t = textOf(s);
+  if (/WALK|HIK/.test(t)) return 'walk';
+  if (/RUN|JOG|TREADMILL/.test(t)) return 'run';
+  if (/BIK|CYCL|SPINNING/.test(t)) return 'cycle';
+  if (/SWIM/.test(t)) return 'swim';
+  if (/SOCCER|FOOTBALL|FUTSAL|BASKET|TENNIS|PADEL|SQUASH|VOLLEY|BADMINTON|HANDBALL|BOX|MARTIAL|RUGBY|HOCKEY|CRICKET/.test(t)) return 'sport';
+  return 'other';
+}
+
+/** What the slot and workout are called: the band's own name, else its type (SOCCER → Football). */
+export function sessionName(s: WearableSession): string {
+  const raw = s.name ?? (s.type ? s.type.charAt(0) + s.type.slice(1).toLowerCase().replace(/_/g, ' ') : 'Exercise');
+  return /^soccer$/i.test(raw) ? 'Football' : raw;
 }
 
 /** 2026-12-08 → 2026-12-07 for -1. */

@@ -493,6 +493,18 @@ const MIGRATIONS: string[] = [
   ALTER TABLE plan_days ADD COLUMN alternative_to INTEGER REFERENCES plan_days (id);
   ${footballWorkSql(Date.now())}
   `,
+  // Which band sessions (walks, football…) رقيب has logged as a workout and an exercise slot
+  // itself, so each is logged once (wearable.ts logSessionWorkouts).
+  `
+  CREATE TABLE wearable_session_logged (
+    session_id TEXT PRIMARY KEY,
+    workout_id INTEGER,
+    entry_id   INTEGER,
+    start_ms   INTEGER NOT NULL,
+    end_ms     INTEGER NOT NULL,
+    logged_ms  INTEGER NOT NULL
+  );
+  `,
 ];
 
 /** Brings a database up to the newest schema. Safe to call from several connections. */

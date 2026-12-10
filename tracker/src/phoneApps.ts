@@ -63,6 +63,8 @@ interface AppJournal {
   get(key: string): unknown;
   set(key: string, value: unknown): void;
   addEntry(entry: { start: number; end: number; label: string; category: string | null }, now?: number): unknown;
+  /** Stretches an entry with this label that ended at most gapMs before start to end instead; false when there's none. */
+  joinEntry?(label: string, start: number, end: number, gapMs: number): boolean;
 }
 
 const OPEN_KEY = 'phoneApps.open';
@@ -78,7 +80,10 @@ export function recordAppEvents(journal: AppJournal, events: AppEvent[], now = D
     }
   }
   const result = sessionsFromAppEvents(events, open);
-  for (const s of result.sessions) journal.addEntry({ start: s.start, end: s.end, label: appLabel(s.app), category: appCategory(s.app) }, now);
+  // A session split across two pulls (leaving the app just as رقيب synced) is joined back up here.
+  for (const s of result.sessions) {
+    if (!journal.joinEntry?.(appLabel(s.app), s.start, s.end, APP_JOIN_GAP_MS)) journal.addEntry({ start: s.start, end: s.end, label: appLabel(s.app), category: appCategory(s.app) }, now);
+  }
   journal.set(OPEN_KEY, result.open);
   return { added: result.sessions.length };
 }

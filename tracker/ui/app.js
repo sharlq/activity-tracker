@@ -6,6 +6,9 @@
 const main = document.getElementById('main');
 const snackbar = document.getElementById('snackbar');
 
+/** Phone entries take their category's colour, so a few minutes of social media stand out in the Phone lane. */
+const PHONE_CLASS = { 'social media': 'ph-social', video: 'ph-video', news: 'ph-news' };
+
 function h(tag, attrs = {}, ...children) {
   const el = document.createElement(tag);
   for (const [key, value] of Object.entries(attrs ?? {})) {
@@ -291,7 +294,7 @@ function timelineCard(day) {
     })),
     // Phone use runs alongside everything else, so it gets its own lane under "Logged".
     ...report.entries.map((e) => ({
-      lane: e.phone ? 'phone' : 'you', start: e.start, end: e.end, cls: 'logged', label: e.label,
+      lane: e.phone ? 'phone' : 'you', start: e.start, end: e.end, cls: e.phone ? `logged${PHONE_CLASS[e.category] ? ` ${PHONE_CLASS[e.category]}` : ''}` : 'logged', label: e.label,
       info: { kind: `Logged${e.category ? ` · ${e.category}` : ''}`, swatch: h('i', { class: 'dot logged' }), heading: e.label, lines: [], when: when(e.start, e.end), hint: 'Logged by you · click to zoom in' },
     })),
     ...day.planComparison.blocks.map((o) => ({

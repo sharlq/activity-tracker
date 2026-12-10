@@ -8,6 +8,7 @@ import type { Fetch, GoogleToken } from './googleHealth.ts';
 import { authUrl, GoogleHealth, loadGoogleClient, loadToken, parseSession, parseSleep, ReconnectNeeded, REDIRECT_URI, secondsOf, syncGoogleHealth, zonesOf } from './googleHealth.ts';
 import { Journal } from './journal.ts';
 import { buildHeart, heartSessions } from './uiHeart.ts';
+import type { WearableSession } from './wearable.ts';
 import { ZONE_BOUNDS_KEY } from './wearable.ts';
 
 const CLIENT = { clientId: 'abc.apps.googleusercontent.com', clientSecret: 'secret-secret' };
@@ -198,11 +199,16 @@ test('syncGoogleHealth: saves days, sessions, sleep, zone bounds and each workou
     const heart = j.wearable.workoutHearts('2026-11-25', '2026-11-25').get(gym.id);
     assert.deepEqual([heart?.avgHr, heart?.maxHr, heart?.totalKcal, heart?.zones?.vigorous], [121, 163, 410, 600]);
 
-    // The band's weightlifting joins the gym workout; the football stands on its own; the untimed one is named.
+    // The football went into the day as a workout and an exercise slot; the weightlifting didn't.
+    assert.deepEqual(
+      j.entriesBetween(start, now).filter((e) => e.category === 'exercise').map((e) => [e.label, e.start, e.end]),
+      [['Football', new Date(2026, 10, 25, 18, 30).getTime(), new Date(2026, 10, 25, 20, 0).getTime()]],
+    );
+    // The band's weightlifting joins the gym workout; the football joins its own workout; the untimed one is named.
     // Zones 1–5 from max heart rate 190: 140 bpm is Zone 3 (74%), 175 is Zone 5 (92%), 160 is Zone 4 (84%).
     const daySeries = j.wearable.days('2026-11-25', '2026-11-25')[0]?.series ?? null;
     const joined = heartSessions(j.workouts('2026-11-25'), j.wearable.workoutHearts('2026-11-25', '2026-11-25'), j.wearable.sessions('2026-11-25', '2026-11-25'), 190, daySeries);
-    assert.deepEqual(joined.sessions.map((s) => [s.name, s.workoutId !== null, s.band?.id ?? null, s.kcal]), [['Upper A', true, 'e1', 380], ['Soccer', false, 'e2', 820]]);
+    assert.deepEqual(joined.sessions.map((s) => [s.name, s.workoutId !== null, s.band?.id ?? null, s.kcal]), [['Upper A', true, 'e1', 380], ['Football', true, 'e2', 820]]);
     assert.deepEqual(joined.sessions[0]?.zones, [0, 0, 1800, 0, 1800]);
     assert.deepEqual(joined.sessions[1]?.zones, [0, 0, 1800, 0, 3600], 'the band session’s own heart rate, 90 min long');
     assert.deepEqual(buildHeart(j, '2026-11-25', dir).today?.zones, [0, 0, 0, 5400, 0]);
@@ -324,6 +330,45 @@ test("the band's nights are logged as Sleep once, never over yours, and kept wit
     j.addEntry({ start: other.start + 900_000, end: other.end, label: 'Slept', category: 'sleep' });
     assert.equal(j.wearable.logSleepEntries([other], other.end + 60_000), 0);
     assert.deepEqual(sleeps().map((e) => e.label), ['Slept']);
+  } finally {
+    j.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("the band's walks and football are logged as workouts and exercise slots, gym work isn't", () => {
+  const dir = folder();
+  const j = new Journal(join(dir, 'data.db'));
+  try {
+    const at = (t: string) => new Date(`2026-12-09T${t}:00`).getTime();
+    const session = (id: string, type: string, from: string, to: string): WearableSession => ({
+      id, day: '2026-12-09', start: at(from), end: at(to), type, name: null, activeSeconds: null, kcal: 300, avgHr: 120, zoneMinutes: null, zones: null,
+    });
+    const walk = session('w', 'WALKING', '06:00', '06:40');
+    const football = session('f', 'SOCCER', '18:00', '20:00');
+    const lifting = session('l', 'WEIGHTLIFTING', '16:30', '17:30');
+    const now = at('21:00');
+    const slots = () => j.entriesBetween(at('00:00'), at('23:59')).filter((e) => e.category === 'exercise');
+
+    // Still going: not logged.
+    assert.equal(j.wearable.logSessionWorkouts([{ ...football, end: now + 60_000 }], now), 0);
+    assert.equal(j.wearable.logSessionWorkouts([walk, football, lifting], now), 2);
+    assert.equal(j.wearable.logSessionWorkouts([walk, football, lifting], now), 0);
+    assert.deepEqual(slots().map((e) => [e.label, e.start, e.end]), [['Walking', walk.start, walk.end], ['Football', football.start, football.end]]);
+    assert.deepEqual(j.workouts('2026-12-09').map((w) => [w.name, w.kind, w.minutes, w.source]), [['Walking', 'walk', 40, 'band'], ['Football', 'sport', 120, 'band']]);
+
+    // The band moves the game: the slot and workout follow. You delete the walk: it stays deleted.
+    j.wearable.logSessionWorkouts([{ ...football, end: at('20:10') }], now);
+    assert.equal(slots().find((e) => e.label === 'Football')?.end, at('20:10'));
+    assert.equal(j.workouts('2026-12-09').find((w) => w.name === 'Football')?.minutes, 130);
+    j.deleteEntry(slots().find((e) => e.label === 'Walking')!.id);
+    j.wearable.logSessionWorkouts([{ ...walk, end: at('06:45') }], now);
+    assert.deepEqual(slots().map((e) => e.label), ['Football']);
+
+    // One you logged yourself isn't logged again.
+    const run = session('r', 'RUNNING', '21:00', '21:30');
+    j.addEntry({ start: run.start, end: run.end, label: 'Evening run', category: 'exercise' });
+    assert.equal(j.wearable.logSessionWorkouts([run], at('22:00')), 0);
   } finally {
     j.close();
     rmSync(dir, { recursive: true, force: true });
