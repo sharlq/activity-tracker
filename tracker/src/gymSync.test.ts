@@ -54,7 +54,7 @@ test('gymSyncer: off without the file, then once at a time and at most once per 
     const logger = new Logger({ file: join(dir, 'log.txt'), echo: false });
     const sync = gymSyncer(join(dir, 'data.db'), dir, logger, () => at, async () => {
       pushes++;
-      return { rides: 0, pulled: 0, removed: 0, planPushed: false, workouts: 1, added: 0, updated: 0 };
+      return { rides: 0, apps: 0, pulled: 0, removed: 0, planPushed: false, workouts: 1, added: 0, updated: 0 };
     });
     assert.equal(sync('start'), null);
     writeFileSync(join(dir, 'gym-sync.json'), JSON.stringify({ url: 'https://a.convex.cloud', syncKey: KEY }));
@@ -199,6 +199,28 @@ test('car rides from the gym app become Car entries, once, across pulls', async 
       [t('07:30'), t('07:55'), 'Car', 'commute'],
       [t('17:40'), t('17:58'), 'Car', 'commute'],
     ]);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('phone app events from the gym app become Phone entries', async () => {
+  const { Journal } = await import('./journal.ts');
+  const { applyAppEvents } = await import('./gymSync.ts');
+  const dir = mkdtempSync(join(tmpdir(), 'gym-apps-'));
+  const dbFile = join(dir, 'data.db');
+  new Journal(dbFile).close();
+  try {
+    const t = (hm: string) => Date.parse(`2026-12-10T${hm}:00+03:00`);
+    const r = applyAppEvents(dbFile, [
+      { app: 'Instagram', kind: 'open', at: t('21:00'), receivedAt: t('21:00') },
+      { app: 'Instagram', kind: 'close', at: t('21:12'), receivedAt: t('21:12') },
+    ], t('22:00'));
+    assert.deepEqual(r, { added: 1, until: t('21:12') });
+    const journal = new Journal(dbFile);
+    const got = journal.entriesBetween(t('00:00'), t('23:59')).map((e) => [e.label, e.category, e.end - e.start]);
+    journal.close();
+    assert.deepEqual(got, [['Phone: Instagram', 'social media', 12 * 60_000]]);
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
