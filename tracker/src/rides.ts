@@ -14,6 +14,8 @@
 
 /** Bluetooth drops for a moment at lights and car washes: gaps shorter than this join two rides. */
 export const JOIN_GAP_MS = 5 * 60_000;
+/** Walking to the car and getting in, and parking and getting out: added before and after each ride. */
+export const RIDE_PAD_MS = 5 * 60_000;
 /** Shorter than this is starting the car and getting out again. */
 export const MIN_RIDE_MS = 2 * 60_000;
 /** A start this old with no end lost its end line; it's dropped. */
@@ -101,7 +103,10 @@ export function recordRideEvents(journal: RideJournal, events: RideEvent[], now 
   if (openStart !== null && now - openStart > STALE_START_MS) openStart = null;
   const result = ridesFromEvents(events, openStart);
   for (const ride of result.rides) {
-    if (!journal.joinEntry?.(RIDE_LABEL, ride.start, ride.end, JOIN_GAP_MS)) journal.addEntry({ start: ride.start, end: ride.end, label: RIDE_LABEL, category: RIDE_CATEGORY }, now);
+    const start = ride.start - RIDE_PAD_MS;
+    const end = ride.end + RIDE_PAD_MS;
+    // Padded rides that overlap (a stop under ten minutes) become one entry.
+    if (!journal.joinEntry?.(RIDE_LABEL, start, end, 0)) journal.addEntry({ start, end, label: RIDE_LABEL, category: RIDE_CATEGORY }, now);
   }
   journal.set(OPEN_KEY, result.openStart);
   return { added: result.rides.length, open: result.openStart !== null };

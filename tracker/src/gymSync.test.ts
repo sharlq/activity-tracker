@@ -196,8 +196,8 @@ test('car rides from the gym app become Car entries, once, across pulls', async 
     const cars = journal.entriesBetween(t("00:00"), t("23:59"));
     journal.close();
     assert.deepEqual(cars.map((e) => [e.start, e.end, e.label, e.category]), [
-      [t('07:30'), t('07:55'), 'Car', 'commute'],
-      [t('17:40'), t('17:58'), 'Car', 'commute'],
+      [t('07:25'), t('08:00'), 'Car', 'commute'],
+      [t('17:35'), t('18:03'), 'Car', 'commute'],
     ]);
   } finally {
     rmSync(dir, { recursive: true, force: true });
@@ -246,6 +246,30 @@ test('a phone app session split across two pulls is joined back up', async () =>
     const got = journal.entriesBetween(t('00:00:00'), t('23:59:00')).map((e) => [e.label, e.start, e.end]);
     journal.close();
     assert.deepEqual(got, [['Phone: Instagram', t('19:07:15'), t('19:18:46')]]);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('car rides with a short stop between them, sent in two pulls, become one padded entry', async () => {
+  const { Journal } = await import('./journal.ts');
+  const { applyRideEvents } = await import('./gymSync.ts');
+  const dir = mkdtempSync(join(tmpdir(), 'gym-rides-stop-'));
+  const dbFile = join(dir, 'data.db');
+  new Journal(dbFile).close();
+  try {
+    const t = (hm: string) => Date.parse(`2026-12-10T${hm}:00+03:00`);
+    applyRideEvents(dbFile, [{ kind: 'start', at: t('07:30'), receivedAt: t('07:30') }, { kind: 'end', at: t('07:55'), receivedAt: t('07:55') }], t('08:00'));
+    // An eight-minute stop: the padded rides overlap, so they join.
+    applyRideEvents(dbFile, [{ kind: 'start', at: t('08:03'), receivedAt: t('08:03') }, { kind: 'end', at: t('08:30'), receivedAt: t('08:30') }], t('09:00'));
+    // A long stop later: a ride of its own.
+    applyRideEvents(dbFile, [{ kind: 'start', at: t('10:00'), receivedAt: t('10:00') }, { kind: 'end', at: t('10:20'), receivedAt: t('10:20') }], t('11:00'));
+    // Sent again: nothing changes.
+    applyRideEvents(dbFile, [{ kind: 'start', at: t('08:03'), receivedAt: t('12:00') }, { kind: 'end', at: t('08:30'), receivedAt: t('12:00') }], t('12:00'));
+    const journal = new Journal(dbFile);
+    const got = journal.entriesBetween(t('00:00'), t('23:59')).map((e) => [e.start, e.end]);
+    journal.close();
+    assert.deepEqual(got, [[t('07:25'), t('08:35')], [t('09:55'), t('10:25')]]);
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }

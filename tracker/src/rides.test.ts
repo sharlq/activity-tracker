@@ -44,9 +44,10 @@ describe('car ride log', () => {
     };
     const now = t('18:00');
     assert.deepEqual(recordRides(journal, [line('start', '07:30'), line('end', '07:55'), line('start', '17:40')].join('\n'), now), { added: 1, open: true, skipped: 0 });
-    assert.deepEqual(entries, [{ start: t('07:30'), end: t('07:55'), label: 'Car', category: 'commute' }]);
+    // Five minutes either side, for getting into the car and out of it.
+    assert.deepEqual(entries, [{ start: t('07:25'), end: t('08:00'), label: 'Car', category: 'commute' }]);
     recordRides(journal, line('end', '17:58'), now);
     assert.equal(entries.length, 2);
-    assert.deepEqual(entries[1], { start: t('17:40'), end: t('17:58'), label: 'Car', category: 'commute' });
+    assert.deepEqual(entries[1], { start: t('17:35'), end: t('18:03'), label: 'Car', category: 'commute' });
   });
 });
