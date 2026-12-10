@@ -54,7 +54,7 @@ test('gymSyncer: off without the file, then once at a time and at most once per 
     const logger = new Logger({ file: join(dir, 'log.txt'), echo: false });
     const sync = gymSyncer(join(dir, 'data.db'), dir, logger, () => at, async () => {
       pushes++;
-      return { pulled: 0, removed: 0, planPushed: false, workouts: 1, added: 0, updated: 0 };
+      return { rides: 0, pulled: 0, removed: 0, planPushed: false, workouts: 1, added: 0, updated: 0 };
     });
     assert.equal(sync('start'), null);
     writeFileSync(join(dir, 'gym-sync.json'), JSON.stringify({ url: 'https://a.convex.cloud', syncKey: KEY }));
@@ -158,6 +158,47 @@ test('applyGymWorkouts: a session finished on the phone is logged as a Gym train
     db.close();
     applyGymWorkouts(file, [w(100_000_002, 6)]);
     assert.deepEqual(slots().map((s) => (s as { label: string }).label), ['Gym']);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('car rides from the gym app become Car entries, once, across pulls', async () => {
+  const { Journal } = await import('./journal.ts');
+  const { applyRideEvents, pullRidesFromGym } = await import('./gymSync.ts');
+  const dir = mkdtempSync(join(tmpdir(), 'gym-rides-'));
+  const dbFile = join(dir, 'data.db');
+  new Journal(dbFile).close();
+  try {
+    const t = (hm: string) => Date.parse(`2026-12-10T${hm}:00+03:00`);
+    const now = t('18:00');
+    // Morning ride, and an evening one whose end hasn't come yet.
+    const first = applyRideEvents(dbFile, [
+      { kind: 'start', at: t('07:30'), receivedAt: t('07:30') },
+      { kind: 'end', at: t('07:55'), receivedAt: t('07:55') },
+      { kind: 'start', at: t('17:40'), receivedAt: t('17:40') },
+    ], now);
+    assert.deepEqual(first, { added: 1, until: t('17:40') });
+
+    // The next pull asks only for what came after, and finishes the evening ride.
+    const asked: number[] = [];
+    const fetchImpl = (async (_url: string, init: { body: string }) => {
+      const body = JSON.parse(init.body) as { path: string; args: { since: number } };
+      asked.push(body.args.since);
+      return new Response(JSON.stringify({ status: 'success', value: [{ kind: 'end', at: t('17:58'), receivedAt: t('17:58') }] }));
+    }) as unknown as typeof fetch;
+    assert.equal(await pullRidesFromGym(dbFile, { url: 'https://x.convex.cloud', syncKey: 'k'.repeat(20) }, { fetch: fetchImpl }), 1);
+    assert.deepEqual(asked, [t('17:40')]);
+
+    // Sending the same events again adds nothing.
+    applyRideEvents(dbFile, [{ kind: 'start', at: t('07:30'), receivedAt: t('07:30') }, { kind: 'end', at: t('07:55'), receivedAt: t('07:55') }], now);
+    const journal = new Journal(dbFile);
+    const cars = journal.entriesBetween(t("00:00"), t("23:59"));
+    journal.close();
+    assert.deepEqual(cars.map((e) => [e.start, e.end, e.label, e.category]), [
+      [t('07:30'), t('07:55'), 'Car', 'commute'],
+      [t('17:40'), t('17:58'), 'Car', 'commute'],
+    ]);
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }

@@ -37,6 +37,10 @@ npm run check-parity                             # the cloud's suggestions match
    command: `npx convex deploy --cmd 'npm run build'`, output `dist`. Add the
    `CONVEX_DEPLOY_KEY` environment variable (Convex dashboard → Settings → Deploy key).
 4. **The phone.** Open the Vercel link, enter the gym key, then *Add to Home Screen*.
+5. **Car rides (optional).** `npx convex env set RIDE_KEY <long random text> --prod`. An iPhone
+   Shortcut on the car's Bluetooth connecting and disconnecting posts `{"kind":"start"}` or
+   `{"kind":"end"}` to `https://<deployment>.convex.site/ride` with `Authorization: Bearer <RIDE_KEY>`.
+   رقيب pulls them with the gym sync (every half hour) and logs each ride as *Car* under Commute.
 
 ## How it fits together
 

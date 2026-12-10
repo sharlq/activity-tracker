@@ -2,6 +2,8 @@ node_modules/
 dist/
 *.log
 config/api-token.txt
+config/phone-rides-key.txt
+config/gym-ride-key.txt
 chrome-extension/build/
 vscode-extension/build/
 report-*.md

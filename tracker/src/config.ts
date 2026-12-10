@@ -42,6 +42,8 @@ function backupSection(raw: Record<string, unknown>): Config['backup'] {
 /** tracker/src and tracker/dist are the same depth, so these work from both. */
 export const CONFIG_FILE = fileURLToPath(new URL('../../config/config.json', import.meta.url));
 export const TOKEN_FILE = fileURLToPath(new URL('../../config/api-token.txt', import.meta.url));
+/** The key the iPhone car-ride Shortcut sends (see rides.ts); made like the API token. */
+export const RIDES_KEY_FILE = fileURLToPath(new URL('../../config/phone-rides-key.txt', import.meta.url));
 export const CATEGORIES_FILE = fileURLToPath(new URL('../../config/categories.json', import.meta.url));
 
 /** ACTIVITY_TRACKER_CATEGORIES lets a test run use its own rules. */

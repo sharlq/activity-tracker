@@ -12,6 +12,8 @@ import Database from 'better-sqlite3';
 import { existsSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import type { Logger } from './logger.ts';
+import type { RideEvent } from './rides.ts';
+import { recordRideEvents } from './rides.ts';
 
 export const GYM_SYNC_FILE = 'gym-sync.json';
 
@@ -248,7 +250,78 @@ export async function pullFromGym(dbFile: string, target: GymTarget, options: { 
   return { saved, removed };
 }
 
+/** The settings row holding the last ride event already pulled (its receivedAt, ms). */
+export const RIDES_PULLED_KEY = 'rides.pulledUntil';
+
+/** A ride event as the gym app's ridesSince returns it. */
+export interface GymRideEvent extends RideEvent {
+  receivedAt: number;
+}
+
+/** Turns ride events from the gym app into Car entries here; the same events twice add nothing. */
+export function applyRideEvents(dbFile: string, events: GymRideEvent[], now = Date.now()): { added: number; until: number | null } {
+  const db = new Database(dbFile, { fileMustExist: true });
+  db.pragma('busy_timeout = 5000');
+  try {
+    const getSetting = db.prepare('SELECT value FROM settings WHERE key = ?');
+    const setSetting = db.prepare('INSERT OR REPLACE INTO settings (key, value) VALUES (?, ?)');
+    const same = db.prepare('SELECT 1 FROM entries WHERE start_ms = ? AND end_ms = ? AND label = ? LIMIT 1');
+    const add = db.prepare('INSERT INTO entries (start_ms, end_ms, label, category, created_ms) VALUES (?, ?, ?, ?, ?)');
+    const journal = {
+      get(key: string): unknown {
+        const row = getSetting.get(key) as { value: string } | undefined;
+        try {
+          return row ? JSON.parse(row.value) : undefined;
+        } catch {
+          return undefined;
+        }
+      },
+      set: (key: string, value: unknown) => void setSetting.run(key, JSON.stringify(value)),
+      addEntry(e: { start: number; end: number; label: string; category: string | null }, at = now) {
+        if (!same.get(e.start, e.end, e.label)) add.run(e.start, e.end, e.label, e.category, at);
+      },
+    };
+    let until: number | null = null;
+    let added = 0;
+    db.transaction(() => {
+      for (const e of events) until = Math.max(until ?? 0, e.receivedAt);
+      added = recordRideEvents(journal, events.map(({ kind, at }) => ({ kind, at })), now).added;
+      if (until !== null) journal.set(RIDES_PULLED_KEY, until);
+    })();
+    return { added, until };
+  } finally {
+    db.close();
+  }
+}
+
+function ridesPulledUntil(dbFile: string): number {
+  const db = new Database(dbFile, { readonly: true, fileMustExist: true });
+  try {
+    const row = db.prepare('SELECT value FROM settings WHERE key = ?').get(RIDES_PULLED_KEY) as { value: string } | undefined;
+    const n = row ? Number(JSON.parse(row.value)) : 0;
+    return Number.isFinite(n) ? n : 0;
+  } finally {
+    db.close();
+  }
+}
+
+/** Fetches car-ride events the iPhone sent to the gym app since the last pull, and saves the rides. */
+export async function pullRidesFromGym(dbFile: string, target: GymTarget, options: { fetch?: Fetch } = {}): Promise<number> {
+  let since = ridesPulledUntil(dbFile);
+  let added = 0;
+  for (;;) {
+    const rows = (await convexQuery(target, 'rides:ridesSince', { since }, options.fetch)) as GymRideEvent[];
+    const r = applyRideEvents(dbFile, rows);
+    added += r.added;
+    if (rows.length < 500 || r.until === null || r.until <= since) break;
+    since = r.until;
+  }
+  return added;
+}
+
 export interface GymSyncResult {
+  /** Car rides made from what the iPhone sent; null when the gym app has no rides yet (not deployed). */
+  rides: number | null;
   pulled: number;
   removed: number;
   planPushed: boolean;
@@ -259,6 +332,8 @@ export interface GymSyncResult {
 
 export async function pushToGym(dbFile: string, target: GymTarget, options: { replacePlan?: boolean; fetch?: Fetch } = {}): Promise<GymSyncResult> {
   const { saved: pulled, removed } = await pullFromGym(dbFile, target, options);
+  // Rides are extra: a gym app deployed before they existed mustn't stop the workout sync.
+  const rides = await pullRidesFromGym(dbFile, target, options).catch(() => null);
   const { plan, workouts } = collectForGym(dbFile);
   const pushed = (await convexMutation(target, 'sync:pushPlan', { ...plan, replacePlan: options.replacePlan ?? false }, options.fetch)) as { planPushed: boolean };
   let added = 0;
@@ -268,11 +343,13 @@ export async function pushToGym(dbFile: string, target: GymTarget, options: { re
     added += r.added;
     updated += r.updated;
   }
-  return { pulled, removed, planPushed: pushed.planPushed, workouts: workouts.length, added, updated };
+  return { rides, pulled, removed, planPushed: pushed.planPushed, workouts: workouts.length, added, updated };
 }
 
 /** How often opening the window may sync again: often enough to be current, not on every click. */
 export const GYM_SYNC_GAP_MS = 5 * 60_000;
+/** How often رقيب syncs on its own while it runs, for workouts and car rides from the phone. */
+export const GYM_PULL_EVERY_MS = 30 * 60_000;
 
 /**
  * The sync as رقيب runs it: in the background, one at a time, at most once per gap, and
@@ -297,7 +374,7 @@ export function gymSyncer(dbFile: string, dir: string, logger: Logger, now: () =
     running = true;
     lastStart = now();
     return push(dbFile, target).then(
-      (r) => logger.info(`Gym sync (${why}): ${r.pulled} from the phone${r.removed ? `, ${r.removed} removed` : ''}, ${r.workouts} workouts, ${r.added} added, ${r.updated} changed${r.planPushed ? ', plan sent' : ''}`),
+      (r) => logger.info(`Gym sync (${why}): ${r.pulled} from the phone${r.removed ? `, ${r.removed} removed` : ''}, ${r.workouts} workouts, ${r.added} added, ${r.updated} changed${r.planPushed ? ', plan sent' : ''}${r.rides ? `, ${r.rides} car ride${r.rides === 1 ? '' : 's'}` : ''}${r.rides === null ? ', car rides unavailable' : ''}`),
       (error: unknown) => logger.error(`Gym sync (${why}) failed`, error),
     ).finally(() => {
       running = false;
