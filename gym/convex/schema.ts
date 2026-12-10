@@ -101,4 +101,6 @@ export default defineSchema({
   weighIns: defineTable({ day: v.string(), weight: v.number(), bodyFat: nullable(v.number()), waist: nullable(v.number()), note: nullable(v.string()), at: v.number() }).index('by_day', ['day']),
   settings: defineTable({ key: v.string(), value: v.any() }).index('by_key', ['key']),
   counters: defineTable({ name: v.string(), value: v.number() }).index('by_name', ['name']),
+  /** The car's Bluetooth connecting (start) or disconnecting (end), sent by an iPhone Shortcut (http.ts); رقيب pulls them. */
+  rideEvents: defineTable({ kind: v.union(v.literal('start'), v.literal('end')), at: v.number(), receivedAt: v.number() }).index('by_received', ['receivedAt']),
 });

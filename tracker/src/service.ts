@@ -14,12 +14,12 @@ import type { ScreenSource, ScreenWindow } from './screens.ts';
 import { rememberVisibleTabs, screenSources } from './screens.ts';
 import { createApi, listen } from './api.ts';
 import { backupFolder, backUp } from './backup.ts';
-import { gymSyncer } from './gymSync.ts';
+import { GYM_PULL_EVERY_MS, gymSyncer } from './gymSync.ts';
 import { FITBIT_SYNC_EVERY_MS, fitbitSyncer } from './googleHealth.ts';
 import type { BrowserTab } from './browser.ts';
 import { domainOf, rememberTab } from './browser.ts';
 import type { Config } from './config.ts';
-import { dataDir } from './config.ts';
+import { dataDir, loadOrCreateToken, RIDES_KEY_FILE } from './config.ts';
 import { pausedUntil, takeStopRequest } from './control.ts';
 import type { EditorReport } from './editor.ts';
 import { rememberEditorReport } from './editor.ts';
@@ -42,6 +42,7 @@ import { unanswered } from './projects.ts';
 import { union } from './report/index.ts';
 import type { PhoneAccess } from './phone.ts';
 import { createPhoneAccess } from './phone.ts';
+import { recordRides } from './rides.ts';
 import { buildDay, createUi, readSettings, readState } from './ui.ts';
 
 /** Ticks can run late under load, so only a clearly longer silence is a gap. */
@@ -536,6 +537,7 @@ export function startService(
 
   let api: Server | null = null;
   let phone: PhoneAccess | null = null;
+  let gymTimer: ReturnType<typeof setInterval> | undefined;
   if (options.apiToken !== undefined) {
     // The phone listener hands its requests to the same window code; bound once both exist.
     let forPhone: ReturnType<typeof createUi> | null = null;
@@ -543,6 +545,7 @@ export function startService(
       store: journal,
       logger,
       port: config.api.port + 1,
+      rides: { key: loadOrCreateToken(RIDES_KEY_FILE), record: (log) => recordRides(journal, log) },
       ui: (request, response, port) => (forPhone as ReturnType<typeof createUi>)(request, response, port),
     });
     const ui = createUi({
@@ -565,6 +568,8 @@ export function startService(
     // The window asks for /status as it loads, so that is when it has opened.
     const syncGym = options.gymSync === true ? gymSyncer(dbPath(), dataDir(), logger) : null;
     syncGym?.('start');
+    // Workouts and car rides from the phone come in while the PC is on, not only when the window opens.
+    if (syncGym) gymTimer = setInterval(() => void syncGym('every half hour'), GYM_PULL_EVERY_MS);
     const uiAndSync: typeof ui = (request, response, port) => {
       if (request.method === 'GET' && request.url?.split('?')[0] === '/v1/ui/status') {
         syncGym?.('window opened');
@@ -604,6 +609,7 @@ export function startService(
       clearInterval(gamepadTimer);
       clearInterval(audioTimer);
       clearInterval(timer);
+      clearInterval(gymTimer);
       store.close();
       journal.close();
       logger.info('Stopped');

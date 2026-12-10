@@ -16,6 +16,11 @@
 // same-origin check). Connecting phones and switching this on or off is only
 // possible from the PC itself.
 //
+// One more route, for the iPhone Shortcut that logs car rides (rides.ts):
+// POST /v1/rides with its own key (config/phone-rides-key.txt) as a bearer
+// token, since Shortcuts can't use the window's cookie. That key can only add
+// rides; it opens nothing else.
+//
 // The phone talks plain HTTP on your Wi-Fi: fine at home, not on a shared
 // network. Everything stays between the phone and this PC.
 import { createHash, randomBytes, randomInt, timingSafeEqual } from 'node:crypto';
@@ -81,7 +86,9 @@ export function isPrivateAddress(address: string | undefined): boolean {
 /** This PC's addresses on private networks, for the "open this on your phone" link. */
 export function lanAddresses(): string[] {
   const found: string[] = [];
-  for (const list of Object.values(networkInterfaces())) {
+  for (const [name, list] of Object.entries(networkInterfaces())) {
+    // Hyper-V and WSL's virtual switches have private addresses a phone can't reach.
+    if (/^vEthernet|virtual|vmware|vbox/i.test(name)) continue;
     for (const item of list ?? []) {
       if (item.family === 'IPv4' && !item.internal && isPrivateAddress(item.address)) found.push(item.address);
     }
@@ -117,8 +124,22 @@ export interface PhoneAccess {
   stop(): void;
 }
 
-export function createPhoneAccess(options: { store: Store; ui: UiHandler; logger: Logger; port: number; now?: () => number; host?: string }): PhoneAccess {
-  const { store, ui, logger, port } = options;
+export interface RideIntake {
+  /** The key the Shortcut sends as "Authorization: Bearer <key>". */
+  key: string;
+  record(log: string): { added: number; open: boolean; skipped: number };
+}
+
+export function createPhoneAccess(options: {
+  store: Store;
+  ui: UiHandler;
+  logger: Logger;
+  port: number;
+  now?: () => number;
+  host?: string;
+  rides?: RideIntake;
+}): PhoneAccess {
+  const { store, ui, logger, port, rides } = options;
   const now = options.now ?? Date.now;
   const bindHost = options.host ?? '0.0.0.0';
   let server: Server | null = null;
@@ -180,6 +201,16 @@ export function createPhoneAccess(options: { store: Store; ui: UiHandler; logger
     const path = request.url?.split('?')[0] ?? '';
     if (path === '/ui/login') throw new HttpError(404, 'not found');
     if (path === '/v1/ui/phone/claim' && request.method === 'POST') return claim(request, response);
+    if (path === '/v1/rides' && request.method === 'POST' && rides) {
+      const presented = (request.headers.authorization ?? '').replace(/^Bearer\s+/i, '').trim();
+      if (!safeEqual(presented, rides.key)) throw new HttpError(401, 'wrong rides key');
+      const { log } = ((await readJson(request)) ?? {}) as Record<string, unknown>;
+      if (typeof log !== 'string') throw new HttpError(400, 'expected {"log": "..."}');
+      const result = rides.record(log);
+      if (result.added) logger.info(`Car rides: added ${result.added}`);
+      send(response, 200, { ok: true, ...result });
+      return;
+    }
     if (path.startsWith('/v1/ui/')) {
       const device = deviceFor(request);
       if (!device) throw new HttpError(401, 'not signed in');

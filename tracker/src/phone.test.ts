@@ -32,6 +32,8 @@ describe('phone access', () => {
   const values = new Map<string, unknown>();
   const store = { get: (k: string) => values.get(k), set: (k: string, v: unknown) => void values.set(k, v) };
   const seen: Array<string | null> = [];
+  const rideLogs: string[] = [];
+  const RIDES_KEY = 'a'.repeat(64);
 
   function call(path: string, { method = 'GET', headers = {}, body }: { method?: string; headers?: Record<string, string>; body?: string } = {}) {
     return new Promise<{ status: number; body: string; cookie: string | undefined }>((resolve, reject) => {
@@ -59,6 +61,7 @@ describe('phone access', () => {
       logger: new Logger({ file: join(dir, 'phone.log') }),
       port,
       host: '127.0.0.1',
+      rides: { key: RIDES_KEY, record: (log) => (rideLogs.push(log), { added: 1, open: false, skipped: 0 }) },
       ui: async (req, res) => {
         seen.push(phoneRequests.get(req)?.name ?? null);
         res.writeHead(200).end('ui');
@@ -105,6 +108,21 @@ describe('phone access', () => {
     const id = phone.status().devices[0]?.id as string;
     assert.equal(phone.removeDevice(id), true);
     assert.equal((await call('/v1/ui/day', { headers: { 'x-raqib': '1', cookie } })).status, 401);
+  });
+
+  it('takes car rides only with the rides key', async () => {
+    const post = (key: string, body: string) =>
+      call('/v1/rides', { method: 'POST', headers: { 'content-type': 'application/json', authorization: `Bearer ${key}` }, body });
+    const log = JSON.stringify({ log: 'start 2026-12-10T08:00:00+03:00\nend 2026-12-10T08:30:00+03:00' });
+    assert.equal((await post('b'.repeat(64), log)).status, 401);
+    assert.equal(rideLogs.length, 0);
+    const ok = await post(RIDES_KEY, log);
+    assert.equal(ok.status, 200);
+    assert.equal(JSON.parse(ok.body).added, 1);
+    assert.equal(rideLogs.length, 1);
+    assert.equal((await post(RIDES_KEY, '{}')).status, 400);
+    // The rides key opens nothing else.
+    assert.equal((await call('/v1/ui/day', { headers: { 'x-raqib': '1', authorization: `Bearer ${RIDES_KEY}` } })).status, 401);
   });
 
   it('ends a code after five wrong tries', async () => {

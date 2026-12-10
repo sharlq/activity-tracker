@@ -9,6 +9,7 @@
  */
 
 import type * as access from "../access.js";
+import type * as http from "../http.js";
 import type * as lib_nums from "../lib/nums.js";
 import type * as lib_planView from "../lib/planView.js";
 import type * as lib_source from "../lib/source.js";
@@ -16,6 +17,7 @@ import type * as lib_summary from "../lib/summary.js";
 import type * as lib_supersets from "../lib/supersets.js";
 import type * as migrations from "../migrations.js";
 import type * as plans from "../plans.js";
+import type * as rides from "../rides.js";
 import type * as strength from "../strength.js";
 import type * as sync from "../sync.js";
 import type * as training from "../training.js";
@@ -28,6 +30,7 @@ import type {
 
 declare const fullApi: ApiFromModules<{
   access: typeof access;
+  http: typeof http;
   "lib/nums": typeof lib_nums;
   "lib/planView": typeof lib_planView;
   "lib/source": typeof lib_source;
@@ -35,6 +38,7 @@ declare const fullApi: ApiFromModules<{
   "lib/supersets": typeof lib_supersets;
   migrations: typeof migrations;
   plans: typeof plans;
+  rides: typeof rides;
   strength: typeof strength;
   sync: typeof sync;
   training: typeof training;

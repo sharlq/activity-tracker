@@ -5493,7 +5493,7 @@ async function phoneCard() {
       pairBox.hidden = false;
       pairBox.replaceChildren(
         h('p', { class: 'hint' }, 'On your phone, open this address, then type the code:'),
-        p.urls.length ? p.urls.map((u) => h('div', { class: 'pair-url' }, u)) : h('p', { class: 'hint' }, 'This PC has no address on a home network right now.'),
+        ...(p.urls.length ? p.urls.map((u) => h('div', { class: 'pair-url' }, u)) : [h('p', { class: 'hint' }, 'This PC has no address on a home network right now.')]),
         h('div', { class: 'pair-code-show num' }, `${p.code.slice(0, 3)} ${p.code.slice(3)}`),
         h('p', { class: 'hint' }, `Works until ${clock(p.expiresAt)}, once.`),
       );
