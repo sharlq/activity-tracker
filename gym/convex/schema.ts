@@ -103,4 +103,6 @@ export default defineSchema({
   counters: defineTable({ name: v.string(), value: v.number() }).index('by_name', ['name']),
   /** The car's Bluetooth connecting (start) or disconnecting (end), sent by an iPhone Shortcut (http.ts); رقيب pulls them. */
   rideEvents: defineTable({ kind: v.union(v.literal('start'), v.literal('end')), at: v.number(), receivedAt: v.number() }).index('by_received', ['receivedAt']),
+  /** An app on the iPhone opening or closing, sent by a Shortcut (http.ts /app); رقيب pulls them as phone time. */
+  appEvents: defineTable({ app: v.string(), kind: v.union(v.literal('open'), v.literal('close')), at: v.number(), receivedAt: v.number() }).index('by_received', ['receivedAt']),
 });
