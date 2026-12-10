@@ -85,6 +85,8 @@ interface RideJournal {
   get(key: string): unknown;
   set(key: string, value: unknown): void;
   addEntry(entry: { start: number; end: number; label: string; category: string | null }, now?: number): unknown;
+  /** Stretches an entry with this label that ended at most gapMs before start to end instead; false when there's none. */
+  joinEntry?(label: string, start: number, end: number, gapMs: number): boolean;
 }
 
 const OPEN_KEY = 'rides.openStart';
@@ -98,7 +100,9 @@ export function recordRideEvents(journal: RideJournal, events: RideEvent[], now 
   let openStart = typeof stored === 'number' ? stored : null;
   if (openStart !== null && now - openStart > STALE_START_MS) openStart = null;
   const result = ridesFromEvents(events, openStart);
-  for (const ride of result.rides) journal.addEntry({ start: ride.start, end: ride.end, label: RIDE_LABEL, category: RIDE_CATEGORY }, now);
+  for (const ride of result.rides) {
+    if (!journal.joinEntry?.(RIDE_LABEL, ride.start, ride.end, JOIN_GAP_MS)) journal.addEntry({ start: ride.start, end: ride.end, label: RIDE_LABEL, category: RIDE_CATEGORY }, now);
+  }
   journal.set(OPEN_KEY, result.openStart);
   return { added: result.rides.length, open: result.openStart !== null };
 }

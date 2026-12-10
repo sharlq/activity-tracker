@@ -570,7 +570,12 @@ export async function syncRange(api: GoogleHealth, db: Database.Database, from: 
     const series = await part(`heart rate in ${session.name ?? session.type ?? 'a session'}`, () => api.hrSeries(session.start, session.end, 10));
     if (series) session.series = series;
   }
-  if (exercise) store.replaceSessions(from, to, sessions, now);
+  if (exercise) {
+    store.replaceSessions(from, to, sessions, now);
+    // Each finished walk, football game, run… goes into the day as a workout and an exercise
+    // slot, so Today has it on its own. Gym work is left to the gym app.
+    store.logSessionWorkouts(sessions, now);
+  }
   const sleep = await part('sleep', () =>
     api.list('sleep', `sleep.interval.civil_end_time >= "${from}" AND sleep.interval.civil_end_time < "${addDays(to, 1)}"`, { reconcile: true, pageSize: 25 }),
   );

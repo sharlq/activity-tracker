@@ -225,3 +225,28 @@ test('phone app events from the gym app become Phone entries', async () => {
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test('a phone app session split across two pulls is joined back up', async () => {
+  const { Journal } = await import('./journal.ts');
+  const { applyAppEvents } = await import('./gymSync.ts');
+  const dir = mkdtempSync(join(tmpdir(), 'gym-apps-join-'));
+  const dbFile = join(dir, 'data.db');
+  new Journal(dbFile).close();
+  try {
+    const t = (hms: string) => Date.parse(`2026-12-10T${hms}+03:00`);
+    applyAppEvents(dbFile, [
+      { app: 'Instagram', kind: 'open', at: t('19:07:15'), receivedAt: t('19:07:15') },
+      { app: 'Instagram', kind: 'close', at: t('19:09:27'), receivedAt: t('19:09:27') },
+    ], t('19:10:00'));
+    applyAppEvents(dbFile, [
+      { app: 'Instagram', kind: 'open', at: t('19:09:39'), receivedAt: t('19:09:39') },
+      { app: 'Instagram', kind: 'close', at: t('19:18:46'), receivedAt: t('19:18:46') },
+    ], t('19:20:00'));
+    const journal = new Journal(dbFile);
+    const got = journal.entriesBetween(t('00:00:00'), t('23:59:00')).map((e) => [e.label, e.start, e.end]);
+    journal.close();
+    assert.deepEqual(got, [['Phone: Instagram', t('19:07:15'), t('19:18:46')]]);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
