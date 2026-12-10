@@ -7,7 +7,7 @@ import { ConvexError } from 'convex/values';
 import { httpRouter } from 'convex/server';
 import { internal } from './_generated/api';
 import { httpAction } from './_generated/server';
-import { checkRideKey, checkSyncKey } from './access';
+import { checkRideKey } from './access';
 
 const reply = (status: number, body: object) => new Response(JSON.stringify(body), { status, headers: { 'content-type': 'application/json' } });
 
@@ -93,56 +93,6 @@ http.route({
       return reply(400, { error: error instanceof ConvexError ? String(error.data) : 'could not save' });
     }
     return reply(200, { ok: true, kind, at });
-  }),
-});
-
-// Orders for رقيب, from a "Tell Raqib" Shortcut. These take "Authorization: Bearer <SYNC_KEY>", not the
-// ride key: an order can change anything in رقيب, so it needs the stronger key.
-//   POST /order  {"text": "log machboos for lunch"}   queued until the PC is on (orders.ts)
-//   GET  /order                                       the newest 5 orders with their replies
-function checkOrderKey(request: Request): Response | null {
-  try {
-    checkSyncKey((request.headers.get('authorization') ?? '').replace(/^Bearer\s+/i, '').trim());
-    return null;
-  } catch (error) {
-    return reply(401, { error: error instanceof ConvexError ? String(error.data) : 'wrong key' });
-  }
-}
-
-http.route({
-  path: '/order',
-  method: 'POST',
-  handler: httpAction(async (ctx, request) => {
-    const denied = checkOrderKey(request);
-    if (denied) return denied;
-    let body: Record<string, unknown>;
-    try {
-      body = (await request.json()) as Record<string, unknown>;
-    } catch {
-      return reply(400, { error: 'expected JSON' });
-    }
-    const text = typeof body['text'] === 'string' ? body['text'] : '';
-    try {
-      const id = await ctx.runMutation(internal.orders.addFromHttp, { text });
-      return reply(200, { ok: true, id, message: 'Queued: رقيب will do it when the PC is on.' });
-    } catch (error) {
-      return reply(400, { error: error instanceof ConvexError ? String(error.data) : 'could not save' });
-    }
-  }),
-});
-
-http.route({
-  path: '/order',
-  method: 'GET',
-  handler: httpAction(async (ctx, request) => {
-    const denied = checkOrderKey(request);
-    if (denied) return denied;
-    const orders = await ctx.runQuery(internal.orders.recent, { limit: 5 });
-    // One readable block for a Shortcut's "Show Result", besides the list itself.
-    const text = orders
-      .map((o) => `${o.status === 'done' ? '✓' : o.status === 'failed' ? '✗' : o.status === 'running' ? '…' : o.status === 'cancelled' ? '–' : '⏳'} ${o.text}${o.reply ? `\n   ${o.reply}` : ''}`)
-      .join('\n\n');
-    return reply(200, { orders, text: text || 'No orders yet.' });
   }),
 });
 
