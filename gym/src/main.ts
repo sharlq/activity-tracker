@@ -1,12 +1,14 @@
 // رقيب at the gym. Screens on the hash: today's plan day a set at a time (#/), a workout's
 // summary (#/summary/<num>), past workouts (#/history), strength score and balance
-// (#/strength, in strength.ts), and plans (#/plans, #/plans/<num>, #/plans/<num>/summary,
+// (#/strength, in strength.ts), orders for رقيب on the PC (#/orders, in orders.ts), and plans (#/plans, #/plans/<num>, #/plans/<num>/summary,
 // in plans.ts). The plans and the engine's suggestions come from Convex; the rest timer
 // runs here (timer.ts).
 import { ConvexClient } from 'convex/browser';
 import type { FunctionReturnType } from 'convex/server';
 import { api } from '../convex/_generated/api';
 import './style.css';
+import type { OrderList } from './orders.ts';
+import { ordersScreen } from './orders.ts';
 import type { PlanList } from './plans.ts';
 import { planEditor, plansScreen, planSummary } from './plans.ts';
 import type { StrengthResult } from './strength.ts';
@@ -59,6 +61,7 @@ let unsubscribe: (() => void) | null = null;
 let online = true;
 let plans: PlanList | undefined;
 let strength: StrengthResult | undefined;
+let orders: OrderList | undefined;
 
 function renderStrength(): void {
   if (route().name !== 'strength' || !strength) return;
@@ -79,9 +82,16 @@ function renderPlans(): void {
   window.scrollTo(0, y);
 }
 
+function renderOrders(): void {
+  if (route().name !== 'orders' || !orders || !client || !key) return;
+  const y = window.scrollY;
+  app.replaceChildren(...ordersScreen(orders, { client, key }));
+  window.scrollTo(0, y);
+}
+
 const app = document.getElementById('app') as HTMLElement;
 
-type Route = { name: 'today' } | { name: 'summary'; num: number } | { name: 'history' } | { name: 'strength' } | { name: 'plans' } | { name: 'plan'; num: number } | { name: 'planSummary'; num: number };
+type Route = { name: 'today' } | { name: 'summary'; num: number } | { name: 'history' } | { name: 'strength' } | { name: 'orders' } | { name: 'plans' } | { name: 'plan'; num: number } | { name: 'planSummary'; num: number };
 
 function route(): Route {
   const m = /^#\/summary\/(\d+)$/.exec(location.hash);
@@ -93,6 +103,7 @@ function route(): Route {
   if (location.hash === '#/plans') return { name: 'plans' };
   if (location.hash === '#/history') return { name: 'history' };
   if (location.hash === '#/strength') return { name: 'strength' };
+  if (location.hash === '#/orders') return { name: 'orders' };
   return { name: 'today' };
 }
 
@@ -136,6 +147,14 @@ function start(): void {
     watch<StrengthResult>((cb, err) => client.onUpdate(api.strength.scores, { key: k, date: localDay(), standards: standardsChoice(), ...(bodyweight !== undefined ? { bodyweight } : {}) }, cb, err), (v) => {
       strength = v;
       renderStrength();
+    });
+  } else if (r.name === 'orders') {
+    const k = key;
+    if (orders) renderOrders();
+    else app.replaceChildren(h('p', { class: 'muted pad' }, 'Loading orders…'));
+    watch<OrderList>((cb, err) => client.onUpdate(api.orders.list, { key: k }, cb, err), (v) => {
+      orders = v;
+      renderOrders();
     });
   } else if (r.name === 'summary') {
     const k = key;
@@ -768,7 +787,7 @@ function todayScreen(): HTMLElement[] {
           'details',
           { class: 'menu' },
           h('summary', { class: 'btn ghost menu-btn', 'aria-label': 'Menu' }, icon(MENU)),
-          h('nav', { class: 'menu-list' }, h('a', { href: '#/strength' }, 'Strength score'), h('a', { href: '#/plans' }, 'Plans'), h('a', { href: '#/history' }, 'Past workouts')),
+          h('nav', { class: 'menu-list' }, h('a', { href: '#/strength' }, 'Strength score'), h('a', { href: '#/plans' }, 'Plans'), h('a', { href: '#/history' }, 'Past workouts'), h('a', { href: '#/orders' }, 'Orders for رقيب')),
         ),
       ),
       h(

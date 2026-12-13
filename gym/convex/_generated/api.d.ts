@@ -16,6 +16,7 @@ import type * as lib_source from "../lib/source.js";
 import type * as lib_summary from "../lib/summary.js";
 import type * as lib_supersets from "../lib/supersets.js";
 import type * as migrations from "../migrations.js";
+import type * as orders from "../orders.js";
 import type * as plans from "../plans.js";
 import type * as rides from "../rides.js";
 import type * as strength from "../strength.js";
@@ -37,6 +38,7 @@ declare const fullApi: ApiFromModules<{
   "lib/summary": typeof lib_summary;
   "lib/supersets": typeof lib_supersets;
   migrations: typeof migrations;
+  orders: typeof orders;
   plans: typeof plans;
   rides: typeof rides;
   strength: typeof strength;

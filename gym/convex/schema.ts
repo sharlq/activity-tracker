@@ -105,4 +105,19 @@ export default defineSchema({
   rideEvents: defineTable({ kind: v.union(v.literal('start'), v.literal('end')), at: v.number(), receivedAt: v.number() }).index('by_received', ['receivedAt']),
   /** An app on the iPhone opening or closing, sent by a Shortcut (http.ts /app); رقيب pulls them as phone time. */
   appEvents: defineTable({ app: v.string(), kind: v.union(v.literal('open'), v.literal('close')), at: v.number(), receivedAt: v.number() }).index('by_received', ['receivedAt']),
+  /**
+   * Orders for رقيب sent from the phone (http.ts /order, or the Orders screen): they wait here
+   * until the PC is on, where رقيب hands each to Claude Code (tracker/src/orders.ts) and writes back its reply.
+   */
+  orders: defineTable({
+    text: v.string(),
+    createdAt: v.number(),
+    status: v.union(v.literal('queued'), v.literal('running'), v.literal('done'), v.literal('failed'), v.literal('cancelled')),
+    startedAt: v.optional(v.number()),
+    finishedAt: v.optional(v.number()),
+    /** Claude's answer, or what went wrong. */
+    reply: v.optional(v.string()),
+  })
+    .index('by_status', ['status', 'createdAt'])
+    .index('by_created', ['createdAt']),
 });
