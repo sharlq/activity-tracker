@@ -41,6 +41,10 @@ npm run check-parity                             # the cloud's suggestions match
    Shortcut on the car's Bluetooth connecting and disconnecting posts `{"kind":"start"}` or
    `{"kind":"end"}` to `https://<deployment>.convex.site/ride` with `Authorization: Bearer <RIDE_KEY>`.
    رقيب pulls them with the gym sync (every half hour) and logs each ride as *Car* under Commute.
+6. **Orders for رقيب (optional).** Nothing to set: *Orders for رقيب* in the menu, or a Shortcut
+   posting `{"text": "…"}` to `https://<deployment>.convex.site/order` with
+   `Authorization: Bearer <SYNC_KEY>`. They wait in `orders` (`convex/orders.ts`) until the PC
+   runs them through Claude Code (see the main README, *Orders from the phone*).
 
 ## How it fits together
 

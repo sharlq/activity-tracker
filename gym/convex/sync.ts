@@ -7,6 +7,7 @@ import { nextNum } from './lib/nums';
 import { loadPlanView } from './lib/planView';
 import { planExerciseFields, workoutFields } from './schema';
 import { MACHINE_SWAPS, machineFor, swappedNames } from '../../tracker/src/machineSwap.ts';
+import { applyWorkoutFix } from '../../tracker/src/setFixes.ts';
 
 const nullable = <T extends Parameters<typeof v.union>[0]>(t: T) => v.union(t, v.null());
 
@@ -86,6 +87,38 @@ export const pushWorkouts = mutation({
       }
     }
     return { added, updated };
+  },
+});
+
+/**
+ * Corrections made on the PC to workouts logged here: weights, reps, a set added or removed,
+ * the date, or the day of the plan. Sending the same ones twice changes nothing more.
+ */
+export const fixSets = mutation({
+  args: {
+    key: v.string(),
+    fixes: v.array(v.object({
+      workoutId: v.number(),
+      sets: v.array(v.object({ num: v.number(), exercise: v.string(), weight: nullable(v.number()), reps: v.number() })),
+      removed: v.array(v.number()),
+      day: v.optional(v.string()),
+      planDay: v.optional(v.object({ num: nullable(v.number()), name: nullable(v.string()) })),
+    })),
+  },
+  handler: async (ctx, { key, fixes }) => {
+    checkSyncKey(key);
+    const days = await ctx.db.query('planDays').collect();
+    const active = (await ctx.db.query('plans').collect()).find((p) => p.active)?.num;
+    for (const fix of fixes) {
+      const w = await ctx.db.query('workouts').withIndex('by_num', (q) => q.eq('num', fix.workoutId)).unique();
+      if (!w || w.deleted || w.origin !== 'gym') continue;
+      // The PC's id for a plan day, unless the day of that name has its own id here.
+      const named = days.filter((d) => d.name === fix.planDay?.name);
+      const planDay = named.find((d) => d.num === fix.planDay?.num) ?? named.find((d) => d.planNum === active) ?? named[0];
+      const { day, start, end, name, planDayNum, sets } = applyWorkoutFix(w, fix, planDay?.num ?? fix.planDay?.num ?? null);
+      // A workout left with no sets goes, as when its last set is removed here.
+      await ctx.db.patch(w._id, { day, start, end, name, planDayNum, sets, updatedAt: Date.now(), ...(sets.length ? {} : { deleted: true }) });
+    }
   },
 });
 
