@@ -7,6 +7,7 @@ import * as control from './control.ts';
 import { Logger } from './logger.ts';
 import { unregisterAppIdentity } from './notify.ts';
 import { EventReader } from './reader.ts';
+import { unregisterDoneButton } from './reminderDone.ts';
 import { startTrackerProcess, supervise as runSupervisor } from './supervisor.ts';
 import { acquireSingleInstance, isRunning } from './win32.ts';
 
@@ -121,6 +122,7 @@ export const shortcut: Command = async (_args, mainScript) => {
 export const uninstall: Command = async () => {
   const removed = autostart.uninstall();
   await unregisterAppIdentity();
+  await unregisterDoneButton();
   console.log(removed ? 'Removed: رقيب will no longer start at login, and its Start menu and desktop shortcuts are gone.' : 'Autostart was not installed.');
   if (isRunning(dataDir())) console.log('The tracker is still running for now. Run "raqib stop" to stop it.');
   return 0;

@@ -18,7 +18,7 @@ export const JOIN_GAP_MS = 5 * 60_000;
 export const RIDE_PAD_MS = 5 * 60_000;
 /** Shorter than this is starting the car and getting out again. */
 export const MIN_RIDE_MS = 2 * 60_000;
-/** A start this old with no end lost its end line; it's dropped. */
+/** Maximum ride duration, measured between the two Bluetooth events. */
 const STALE_START_MS = 12 * 60 * 60_000;
 const MAX_LINES = 500;
 
@@ -97,11 +97,11 @@ export const RIDE_LABEL = 'Car';
 export const RIDE_CATEGORY = 'commute';
 
 /** Saves the rides in a set of events. The same events twice add nothing new. */
-export function recordRideEvents(journal: RideJournal, events: RideEvent[], now = Date.now()): { added: number; open: boolean } {
+export function recordRideEvents(journal: RideJournal, events: RideEvent[], now = Date.now(), through = now): { added: number; open: boolean } {
   const stored = journal.get(OPEN_KEY);
-  let openStart = typeof stored === 'number' ? stored : null;
-  if (openStart !== null && now - openStart > STALE_START_MS) openStart = null;
-  const result = ridesFromEvents(events, openStart);
+  // Match delayed ends first. The time the PC woke up says nothing about ride duration.
+  const result = ridesFromEvents(events, typeof stored === 'number' ? stored : null);
+  if (result.openStart !== null && through - result.openStart > STALE_START_MS) result.openStart = null;
   for (const ride of result.rides) {
     const start = ride.start - RIDE_PAD_MS;
     const end = ride.end + RIDE_PAD_MS;

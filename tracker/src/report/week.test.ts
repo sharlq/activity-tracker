@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
 import type { DayFigures } from './week.ts';
-import { clockOf, mondayOf, observations, weekTotals } from './week.ts';
+import { clockOf, matchedWeekdays, mondayOf, observations, trialResults, weekTotals } from './week.ts';
 
 const HOUR = 3600_000;
 const start = (d: number) => new Date(2026, 10, d).getTime();
@@ -34,6 +34,45 @@ const night = (d: number, bedHour: number, hours: number) => {
 };
 
 describe('weekly review', () => {
+  it('matches only completed tried dates and reports missing readings separately from unanswered days', () => {
+    const days = [figures(9, { focusMs: 0 }), figures(10), figures(11), figures(12), figures(13)];
+    const before = [figures(2), figures(3, { activeMs: 0 }), figures(4), figures(5), figures(6)];
+    const r = trialResults({
+      id: 1, week: '2026-11-09', title: 'Read first', metric: 'focusMs',
+      dates: { '2026-11-09': 'tried', '2026-11-10': 'tried', '2026-11-11': 'skipped', '2026-11-12': null, '2026-11-13': 'tried' },
+    }, days, before, '2026-11-13');
+    assert.deepEqual(r.current, { value: 0, days: 1 });
+    assert.equal(r.previous?.value, 2 * HOUR);
+    assert.equal(r.missing, 1);
+    assert.equal(r.unanswered, 1);
+    assert.deepEqual(r.pairs.map((p) => p.baseline), ['2026-11-02', '2026-11-03']);
+  });
+  it('compares completed weekdays only where both weeks recorded the measure', () => {
+    const days = [
+      figures(9, { focusMs: 0, mood: 4, sleep: night(8, 23, 7) }),
+      figures(10, { focusMs: HOUR, mood: 2 }),
+      figures(11, { activeMs: 0, mood: null }),
+      figures(12, { focusMs: 5 * HOUR, mood: 5 }),
+      figures(13, { past: false, sleep: night(12, 22, 9) }),
+    ];
+    const before = [
+      figures(2, { mood: null, sleep: night(1, 22, 8) }),
+      figures(3, { activeMs: 0, mood: 3 }),
+      figures(4, { focusMs: HOUR, mood: 1 }),
+      figures(5, { mood: 4 }),
+      figures(6),
+    ];
+    const m = matchedWeekdays(days, before, '2026-11-12');
+    assert.equal(m.completedDays, 3);
+    assert.deepEqual(m.focusMs, { current: { value: 0, days: 1 }, previous: { value: 2 * HOUR, days: 1 } });
+    assert.equal(m.mood.current?.value, 2);
+    assert.equal(m.mood.previous?.value, 3);
+    assert.equal(m.sleepMs.previous?.value, 8 * HOUR);
+    assert.equal(m.energy.current, null);
+    assert.equal(matchedWeekdays(days, before, '2026-11-09').focusMs.previous, null);
+    assert.equal(weekTotals(days, [9, 10, 11, 12, 13].map(start)).sleepMs?.days, 1);
+  });
+
   it('finds the Monday of any day, across a month end', () => {
     assert.equal(mondayOf('2026-11-10'), '2026-11-09');
     assert.equal(mondayOf('2026-11-09'), '2026-11-09');

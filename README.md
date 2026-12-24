@@ -1,6 +1,11 @@
-# رقيب (Raqib)
+# رقيب (Raqib 2)
 
-A local-only record of how you spend your day on your Windows PC. Nothing leaves the machine.
+Version 2 is the main Windows app. Open **رقيب** from the desktop or Start menu.
+The window and recorder use the same local journal, settings and reminders.
+The separate preview window is no longer needed.
+
+Raqib stores your activity journal on your Windows PC. Optional Gym sync, Fitbit,
+phone access and phone orders can share data with other devices and services.
 
 Tracks the app in front, idle time, games, Chrome sites, VS Code and Cursor projects, and
 Claude Code sessions, plus music, podcasts, and videos playing in the background while you
@@ -170,23 +175,51 @@ is a page served by رقيب itself on 127.0.0.1, shown in a Chrome (or Edge) ap
   you logged. Plan blocks are green when kept, amber when partly kept, and red when missed. Below it: the gaps still to log, mood and energy, the day's goals, last night's
   sleep, your tasks, multitasking, and where the PC time went. Use the arrows to look at
   earlier days.
-- **Morning:** last night's sleep (confirm the estimate or correct it), yesterday at a
-  glance (active time, focus, tasks and goals, mood, unlogged gaps), then a check-in (mood
-  and energy, 1 to 5), your goals for the day, your projects with today's targets,
-  and today's tasks. Unfinished tasks
-  from yesterday can be brought over with one click. On Mondays it links to last week's
-  review.
-- **Evening log:** how you felt (mood, energy, and a note on what affected your day), then
-  every gap of 15 minutes or more without active PC use, each with quick answers (Sleep,
-  Meal, Out, Exercise...) or your own words, and times you can adjust to split a gap. Then
-  what you did on each active project, against today's targets, then mark each goal met,
-  partly, or missed, and tick off the day's tasks.
+- **Quick add** opens from any page with the plus button or **Alt+Q**. Add a task for
+  today or tomorrow and optionally write down its first step. Escape keeps a draft
+  in this tab. Discard clears it.
+- **Resume here** appears under the next task on Today. Pin a different task to
+  bring it into focus. Choose the note to edit or remove it. When you bring an
+  unfinished task into a new day, its note comes with it.
+- **Focus** starts a timed or open-ended session on the current task. Return to
+  Today to end it; an open-ended one stops by itself after 4 hours. Routine prompts wait while the timer runs. Reminders you
+  scheduled still arrive. The timer does not mark a task complete.
+- **Day templates** let you save a day's blocks from Morning or the plan editor.
+  Choose a template, preview the times and select which blocks to add. Conflicts
+  with existing blocks are skipped, including overnight commitments. Deleting a
+  template leaves existing plans intact.
+- **Adjust plan** on Today previews a later start for an unfinished block.
+  Keep the original end time and optionally put the lost minutes into a free
+  slot tomorrow. Mark commitments **Fixed time** in the full editor to exclude
+  them from adjustments. The plan review retains the original times. Undo
+  is available today before the block ends if neither block has changed and
+  the original time is still free.
+- **Search notes** in the top bar searches saved check-ins, project notes
+  and What I learned by phrase and optional date range. Selecting a result
+  opens the original entry. Searches run locally on the PC.
+- **Morning** lets you pin a priority, bring over unfinished tasks and check in
+  on mood and energy. Expand the details to review yesterday and confirm sleep.
+  Choose **Today**, **Schedule** or **Leave for later** for unfinished tasks.
+  Saved tasks remain in Morning until scheduled or completed. Copies link to
+  the original task and keep its resume note. After two moves, **Break it down**
+  lets you choose a smaller next step. Mondays also link to last week's review.
+- **Evening log** puts unanswered items first. Review gaps in PC use, check off
+  tasks and record progress on goals and projects. Reopen saved answers to make
+  corrections. Choose **First step for tomorrow** to add a task for the next day.
+- **Weekly experiment** lets you try one change per week. Choose days this week
+  or next week and a measure. Mark **Tried** or **Skipped** on Today or Week.
+  The comparison pairs completed Tried days with the same weekdays one week
+  earlier. Missing readings, skipped days and unanswered days are shown separately.
 - **Week:** Monday to Sunday: average focus, sleep, mood, and energy (with arrows against
   the week before), goals met and tasks done, a day-by-day table, bedtime and waking times
   and how much they vary, when in the day you focus, the biggest distractions, and a few
   plain observations ("After nights under 6h30m you focused 1h10m a day, against 2h40m
   after longer nights"). It only compares when it has at least two days on each side. Two
   boxes for your own review: what went well, and what to change next week.
+  **Same weekdays** matches completed days with data in both weeks for each average.
+  **Full weeks** includes today so far and compares all available days against the
+  previous week. Tasks, goals and unlogged time always show the selected week's totals.
+  On a phone, expand a day to see details or open its timeline.
 - **Projects:** every project as a card with its progress bar, sub-tasks, today's targets, and
   a warning for any not touched in 3 days. Open one to add and edit sub-tasks, enter how many
   you did today (it saves as you type), tick checkboxes, write what you did, or mark "nothing
@@ -197,7 +230,8 @@ is a page served by رقيب itself on 127.0.0.1, shown in a Chrome (or Edge) ap
 - **Reminders:** "every N minutes/hours between two times" or "at these times", on chosen
   weekdays. A reminder stays on screen until you press **Done** or **Snooze**. If the PC was
   asleep through several reminder times, you get one reminder when it wakes, saying when it
-  was due, not a burst. Nothing pops up while the screen is locked; it waits for you.
+  was due, not a burst. Nothing pops up while the screen is locked; it waits for you. رقيب
+  records when you press **Done**: the page shows today's, and `raqib reminders [date]` any day's.
 - **Settings:** when the morning page opens (default: first use between 08:00 and 12:00),
   when the evening log comes (22:00) and the cut-off after which it waits for the morning (23:00), the project reminder and when a project counts as untouched, the shortest gap worth asking about (15 minutes), how
   to ask when you come back (a small window, a notification, or not at all), and whether to
@@ -290,6 +324,12 @@ The timeline shows details when you hover a bar. To zoom, scroll over it, drag a
 stretch, or click a bar; double-click or **Whole day** zooms back out. Clicking a gap jumps
 to its form.
 
+Open **Activity list** under the chart for a chronological view of each
+activity, its times and duration. Select **Gaps only** to jump straight to
+missing time. Enter opens the selected gap. Escape returns to that row and
+keeps your draft. After saving, **Undo** in the gap panel reopens the latest
+gap if its entry is unchanged.
+
 ## Your day from the command line, or through Claude
 
 Everything the window does with your day also works as commands, which write straight to
@@ -323,7 +363,7 @@ npm run raqib -- goal add "Finish the health insurance form"
 npm run raqib -- week
 ```
 
-Also `unlog <id>`, `tasks`, `task done|undo|rm <id>`, `goals [date]`,
+Also `unlog <id>`, `tasks`, `task done|undo|rm <id>` (`task done <id> --amount N` for a task linked to a project), `goals [date]`,
 `goal met|partly|missed|clear|rm <id>`, `sleep [date]`, `reminders`,
 `remind on|off|rm <id>`, and `remind add "..." --every 1h --from 09:00 --until 22:00 --days weekdays`.
 `day --json` and `week --json` print every figure. Run `npm run raqib` for the full list.
@@ -331,6 +371,44 @@ Also `unlog <id>`, `tasks`, `task done|undo|rm <id>`, `goals [date]`,
 The skill in `.claude/skills/raqib` teaches Claude Code these commands. In a Claude session
 in this folder, say "let's log my day" (or "I was at the gym 6 to 7", or "remind me to take
 my pills at 9 and 21") and Claude reads the gaps, asks what you did, and logs it.
+
+### Orders from the phone
+
+Tell رقيب what to do from your phone, even while the PC is off: "log machboos for lunch,
+about 650 kcal", "I was at the gym 6 to 7", "add gym tomorrow at 6pm for an hour". Each order waits
+on Convex (the gym app's backend) until the PC is on. Then رقيب runs it through Claude Code
+in the background if you opted in, and writes Claude's reply back to the phone. It
+checks for orders when it starts and then every minute.
+
+Send them from the gym app (menu → *Orders for رقيب*, which also shows each order's state
+and reply), or from an iPhone Shortcut ("Tell Raqib") that asks for text or dictation and posts it:
+
+```
+POST https://<deployment>.convex.site/order
+Authorization: Bearer <SYNC_KEY>
+{"text": "log machboos for lunch"}
+```
+
+`GET` on the same address (same key) returns the newest five with their replies; its `text`
+field is ready for *Show Result*.
+
+Set up once:
+
+1. The gym sync's `gym-sync.json` (see `gym/README.md`). Orders use the same file.
+2. Claude Code signed in on the PC: `npm i -g @anthropic-ai/claude-code`, then run `claude`
+   once and sign in. رقيب finds it on PATH (or set `"claude": "C:\\path\\to\\claude.exe"`
+   in `gym-sync.json`). Orders are off by default. Set `"orders": true` there to opt in.
+3. Deploy the gym app's Convex functions (`npx convex deploy` in `gym/`).
+
+**Settings → Recording & connections** lets you pause PC recording, see the last
+successful background checks and stop Gym, Fitbit or phone orders independently.
+Pausing recording leaves these connections active. Turning off a connection keeps
+its credentials and lets any request in progress finish. Manual CLI sync is separate.
+
+Unattended orders pre-approve adding a task, goal, plan block, meal or activity.
+Make edits and deletions in the app. Each order counts against your
+Claude usage like any session. A run is stopped after 10 minutes; one cut off by the PC
+going to sleep is marked failed after 30 rather than run twice. Results also go to رقيب's log.
 
 ## Projects
 
@@ -340,6 +418,13 @@ a sub-task is either **measured** ("Lecture slides, 120 slides", with a progress
 **checkbox** ("Book the venue"). The project's bar is the average of its sub-tasks, each
 counting the same whatever its size. Manage them on the window's **Projects** page, from the
 command line, or through Claude.
+
+In **Projects → Plan**, choose **Set daily pace** on a measured sub-task.
+Pick an end date and check the days you can work. The preview divides the
+remaining work across those days in whole units. It includes work already
+done today in today's target and reserves work assigned after the end date.
+Saving replaces targets only within that range, including clearing targets
+on unchecked days. Recorded progress stays intact.
 
 Every evening the evening log asks what you did on each active project: type how many you did
 of each sub-task ("16 slides"), tick what you finished, add a note, or press **Nothing today**.
@@ -507,6 +592,11 @@ a **Sleep** entry, so **Last night** on Today and the day's timeline have it wit
 logging anything. Each night is logged once: one you already logged yourself is left alone,
 and one you delete stays deleted. If the band later moves the times, the entry moves too,
 unless you changed it.
+
+**Walks and sport from the band:** each finished walk, run or game is logged the same way, as
+a workout and an exercise slot. Weights are left to the gym app. One you already logged
+yourself is left alone, but a walk during a gym session is still logged, on top of the gym's
+own time.
 
 It's under **Health → Exercise → Heart & calories**, with zones on each workout in the **Log**
 and **Burned** on the Food page. From a terminal, run `raqib fitbit`.

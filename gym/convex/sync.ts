@@ -3,6 +3,7 @@
 import { v } from 'convex/values';
 import { mutation, query } from './_generated/server';
 import { checkSyncKey } from './access';
+import { invalidateReports } from './lib/reports';
 import { nextNum } from './lib/nums';
 import { loadPlanView } from './lib/planView';
 import { planExerciseFields, workoutFields } from './schema';
@@ -29,7 +30,7 @@ const sameValue = (a: unknown, b: unknown) => JSON.stringify(canonical(a)) === J
 /**
  * The PC's plan and body data. The plan goes in as "Main plan" only while there are no
  * plans here (or with replacePlan): once you edit plans on the phone, the phone owns them.
- * Checkpoints, body goals, weigh-ins and settings are replaced every time.
+ * Checkpoints, body goals, weigh-ins and settings are updated only when their contents change.
  */
 export const pushPlan = mutation({
   args: {
@@ -56,12 +57,12 @@ export const pushPlan = mutation({
       for (const e of exercises) await ctx.db.insert('planExercises', { ...e, restSeconds: rest.get(e.num) ?? e.restSeconds });
     }
     for (const table of ['checkpoints', 'bodyGoals', 'weighIns', 'settings'] as const) {
-      for (const row of await ctx.db.query(table).collect()) await ctx.db.delete(row._id);
+      const incoming = { checkpoints, bodyGoals, weighIns, settings }[table];
+      const rows = await ctx.db.query(table).collect();
+      if (sameValue(rows.map(({ _id, _creationTime, ...data }) => data), incoming)) continue;
+      for (const row of rows) await ctx.db.delete(row._id);
+      for (const row of incoming) await ctx.db.insert(table, row);
     }
-    for (const c of checkpoints) await ctx.db.insert('checkpoints', c);
-    for (const g of bodyGoals) await ctx.db.insert('bodyGoals', g);
-    for (const w of weighIns) await ctx.db.insert('weighIns', w);
-    for (const s of settings) await ctx.db.insert('settings', s);
     return { planPushed, days: days.length, exercises: exercises.length };
   },
 });
@@ -73,20 +74,45 @@ export const pushWorkouts = mutation({
     checkSyncKey(key);
     let added = 0;
     let updated = 0;
+    const changed: string[] = [];
     for (const w of workouts) {
       const found = await ctx.db.query('workouts').withIndex('by_num', (q) => q.eq('num', w.num)).unique();
       if (!found) {
         await ctx.db.insert('workouts', { ...w, origin: 'pc' });
+        if (w.sets.length) changed.push(w.day);
         added++;
-      } else if (found.origin === 'pc') {
-        // رقيب syncs every time it opens, so leave what hasn't changed alone.
+      } else if (found.origin === 'pc' && !found.deletedByPc) {
+        // A retry or forced replay need not invalidate history.
         const { _id, _creationTime, ...stored } = found;
         if (sameValue(stored, { ...w, origin: 'pc' })) continue;
         await ctx.db.replace(_id, { ...w, origin: 'pc' });
+        changed.push(found.day, w.day);
         updated++;
       }
     }
+    await invalidateReports(ctx, ...changed);
     return { added, updated };
+  },
+});
+
+/** Acknowledge the exact record, never a different workout with a reused number. */
+export const deleteWorkouts = mutation({
+  args: { key: v.string(), deletions: v.array(v.object({ num: v.number(), createdAt: v.number() })) },
+  handler: async (ctx, { key, deletions }) => {
+    checkSyncKey(key);
+    const acknowledged: number[] = [];
+    const changed: string[] = [];
+    for (const { num, createdAt } of deletions) {
+      const w = await ctx.db.query('workouts').withIndex('by_num', (q) => q.eq('num', num)).unique();
+      if (w && w.createdAt !== createdAt) continue;
+      if (w && !w.deletedByPc) {
+        changed.push(w.day);
+        await ctx.db.patch(w._id, { deleted: true, deletedByPc: true, sets: [], logs: [], note: null, updatedAt: Date.now() });
+      }
+      acknowledged.push(num);
+    }
+    await invalidateReports(ctx, ...changed);
+    return acknowledged;
   },
 });
 
@@ -99,7 +125,10 @@ export const fixSets = mutation({
     key: v.string(),
     fixes: v.array(v.object({
       workoutId: v.number(),
-      sets: v.array(v.object({ num: v.number(), exercise: v.string(), weight: nullable(v.number()), reps: v.number() })),
+      sets: v.array(v.object({
+        num: v.number(), exercise: v.string(), weight: nullable(v.number()), reps: nullable(v.number()),
+        rpe: v.optional(v.number()), seconds: v.optional(v.number()), distance: v.optional(v.number()),
+      })),
       removed: v.array(v.number()),
       day: v.optional(v.string()),
       planDay: v.optional(v.object({ num: nullable(v.number()), name: nullable(v.string()) })),
@@ -109,6 +138,7 @@ export const fixSets = mutation({
     checkSyncKey(key);
     const days = await ctx.db.query('planDays').collect();
     const active = (await ctx.db.query('plans').collect()).find((p) => p.active)?.num;
+    const changed: string[] = [];
     for (const fix of fixes) {
       const w = await ctx.db.query('workouts').withIndex('by_num', (q) => q.eq('num', fix.workoutId)).unique();
       if (!w || w.deleted || w.origin !== 'gym') continue;
@@ -116,9 +146,11 @@ export const fixSets = mutation({
       const named = days.filter((d) => d.name === fix.planDay?.name);
       const planDay = named.find((d) => d.num === fix.planDay?.num) ?? named.find((d) => d.planNum === active) ?? named[0];
       const { day, start, end, name, planDayNum, sets } = applyWorkoutFix(w, fix, planDay?.num ?? fix.planDay?.num ?? null);
-      // A workout left with no sets goes, as when its last set is removed here.
-      await ctx.db.patch(w._id, { day, start, end, name, planDayNum, sets, updatedAt: Date.now(), ...(sets.length ? {} : { deleted: true }) });
+      changed.push(w.day, day);
+      // A workout left with no sets goes, as when its last set is removed here. One that had none stays.
+      await ctx.db.patch(w._id, { day, start, end, name, planDayNum, sets, updatedAt: Date.now(), ...(sets.length || !w.sets.length ? {} : { deleted: true }) });
     }
+    await invalidateReports(ctx, ...changed);
   },
 });
 

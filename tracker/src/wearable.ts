@@ -5,6 +5,7 @@
 import type Database from 'better-sqlite3';
 import type { HrSeries } from './heartZones.ts';
 import { parseSeries, sliceSeries } from './heartZones.ts';
+import { nextPcId } from './setFixes.ts';
 
 /** Seconds in each heart-rate zone, as Google Health names them. */
 export interface Zones {
@@ -291,18 +292,28 @@ export class WearableStore {
    * and an exercise time slot tied to it, so Today and the training list have it without you
    * logging it. Weights and strength are left to the gym app. Each is logged once: one you already
    * logged yourself (an exercise slot or a workout over that time) is left alone, and one you
-   * delete stays deleted. If the band later moves the times, both move with it, unless you changed
+   * delete stays deleted. A walk during a gym session is still logged: the gym slot covers the
+   * whole visit, and says nothing of the walk. If the band later moves the times, both move with it, unless you changed
    * the slot. Returns how many it logged.
    */
   logSessionWorkouts(sessions: readonly WearableSession[], now = Date.now()): number {
     const seen = this.db.prepare('SELECT workout_id, entry_id, start_ms, end_ms FROM wearable_session_logged WHERE session_id = ?');
     const mark = this.db.prepare('INSERT OR REPLACE INTO wearable_session_logged (session_id, workout_id, entry_id, start_ms, end_ms, logged_ms) VALUES (?, ?, ?, ?, ?, ?)');
-    const slotByHand = this.db.prepare("SELECT 1 FROM entries WHERE category = 'exercise' AND start_ms < ? AND end_ms > ? LIMIT 1");
-    const workoutThen = this.db.prepare('SELECT 1 FROM workouts WHERE start_ms IS NOT NULL AND minutes > 0 AND start_ms < ? AND start_ms + minutes * 60000 > ? LIMIT 1');
+    const slotsThen = this.db.prepare(`SELECT e.label AS name, w.kind FROM entries e LEFT JOIN workouts w ON w.id = e.workout_id
+      WHERE e.category = 'exercise' AND e.start_ms < ? AND e.end_ms > ?`);
+    const workoutsThen = this.db.prepare('SELECT name, kind FROM workouts WHERE start_ms IS NOT NULL AND minutes > 0 AND start_ms < ? AND start_ms + minutes * 60000 > ?');
+    const alreadyLogged = (s: WearableSession): boolean => {
+      const then = [...slotsThen.all(s.end, s.start), ...workoutsThen.all(s.end, s.start)] as { name: string; kind: string | null }[];
+      const walk = kindOfSession(s) === 'walk';
+      // A slot you typed has no workout behind it, so only its label says it was the gym
+      // ("Walk to the gym" is the walk itself).
+      const gym = (t: { name: string; kind: string | null }) => (t.kind === null ? GYM_WORDS.test(t.name) && !/WALK|HIK|TREADMILL/i.test(t.name) : t.kind === 'strength');
+      return then.some((t) => !(walk && gym(t)));
+    };
     const entry = this.db.prepare('SELECT start_ms, end_ms FROM entries WHERE id = ?');
     // Below the gym app's ids, so a phone workout never lands on one of these.
     const addWorkout = this.db.prepare(`INSERT INTO workouts (id, day, start_ms, name, kind, minutes, calories, note, source, external_id, created_ms)
-      VALUES ((SELECT COALESCE(MAX(id), 0) + 1 FROM workouts WHERE id < ${GYM_IDS_FROM}), ?, ?, ?, ?, ?, ?, NULL, 'band', ?, ?)`);
+      VALUES (${nextPcId('workouts')}, ?, ?, ?, ?, ?, ?, NULL, 'band', ?, ?)`);
     const moveWorkout = this.db.prepare('UPDATE workouts SET day = ?, start_ms = ?, minutes = ?, calories = COALESCE(?, calories) WHERE id = ?');
     const addSlot = this.db.prepare("INSERT INTO entries (start_ms, end_ms, label, category, created_ms, workout_id) VALUES (?, ?, ?, 'exercise', ?, ?)");
     const moveSlot = this.db.prepare('UPDATE entries SET start_ms = ?, end_ms = ? WHERE id = ?');
@@ -326,7 +337,7 @@ export class WearableStore {
           }
           continue;
         }
-        if (slotByHand.get(s.end, s.start) || workoutThen.get(s.end, s.start)) {
+        if (alreadyLogged(s)) {
           mark.run(s.id, null, null, s.start, s.end, now);
           continue;
         }
@@ -406,13 +417,12 @@ export class WearableStore {
   }
 }
 
-/** The gym app's workout ids start here (gymSync.ts GYM_FIRST_NUM). */
-const GYM_IDS_FROM = 100_000_000;
-
 const textOf = (s: WearableSession) => `${s.type ?? ''} ${s.name ?? ''}`.toUpperCase();
 
+const GYM_WORDS = /WEIGHT|STRENGTH|LIFT|GYM|CROSSFIT|CIRCUIT|CALISTHENIC|RESISTANCE/i;
+
 /** Weights and strength: the gym app logs those, so the band's copy isn't logged again. */
-export const isGymWork = (s: WearableSession): boolean => /WEIGHT|STRENGTH|LIFT|GYM|CROSSFIT|CIRCUIT|CALISTHENIC|RESISTANCE/.test(textOf(s));
+export const isGymWork = (s: WearableSession): boolean => GYM_WORDS.test(textOf(s));
 
 /** The workout kind a band session counts as. */
 export function kindOfSession(s: WearableSession): 'walk' | 'run' | 'cycle' | 'swim' | 'sport' | 'other' {

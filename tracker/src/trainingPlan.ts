@@ -106,7 +106,7 @@ function load(journal: TrainingSource, exercises: readonly PlanExercise[]): Trai
 export function planStates(journal: TrainingSource, today: string): { days: PlanDay[]; states: ExerciseState[] } {
   const days = journal.planDays();
   const exercises = journal.planExercises();
-  const sets = load(journal, exercises);
+  const sets = load(journal, exercises).filter((s) => s.day <= today);
   const dayName = new Map(days.map((d) => [d.id, d.name]));
   return { days, states: exercises.map((e) => exerciseState(e, dayName.get(e.dayId) ?? '?', sets, today)) };
 }
@@ -138,13 +138,16 @@ export function todayView(journal: TrainingSource, date: string, dayId: number):
   const workout = journal.planWorkout(date, dayId);
   const exercises = journal.planExercises().filter((e) => e.dayId === dayId);
   const sets = load(journal, exercises);
+  // A backdated workout needs the history available at the start of that day.
+  // Filter before grouping so later imports cannot affect copied-session detection.
+  const prior = sets.filter((s) => s.day < date);
   return {
     date,
     day,
     days,
     workoutId: workout?.id ?? null,
     exercises: exercises.map((e) => {
-      const state = exerciseState(e, day.name, sets, date, workout ? { before: workout.id } : {});
+      const state = exerciseState(e, day.name, prior, date);
       const names = new Set(namesOf(e).map((n) => n.toLowerCase()));
       const mine = sets.filter((s) => s.workoutId === workout?.id && names.has(s.exercise.toLowerCase()));
       const logged = mine.map((s) => ({ id: s.setId, weight: s.weight, reps: s.reps, at: s.at ?? null }));
@@ -165,7 +168,7 @@ export function todayView(journal: TrainingSource, date: string, dayId: number):
  * The plan day to do next: the one after the last one logged, else the first. A day done in
  * another's place counts as that day, and is never the one suggested.
  */
-export function nextPlanDay(journal: TrainingSource): number | null {
+export function nextPlanDay(journal: TrainingSource, through = '9999-12-31', whenEmpty?: number | null): number | null {
   const all = journal.planDays();
   const ids = new Set(all.map((d) => d.id));
   const baseOf = (id: number) => {
@@ -174,12 +177,12 @@ export function nextPlanDay(journal: TrainingSource): number | null {
   };
   const days = all.filter((d) => baseOf(d.id) === d.id);
   if (!days.length) return null;
-  const { states } = planStates(journal, '9999-12-31');
+  const { states } = planStates(journal, through);
   const last = states
     .flatMap((s) => s.sessions.filter((x) => x.planDayId !== null))
     .sort((a, b) => a.day.localeCompare(b.day) || a.workoutId - b.workoutId)
     .at(-1);
-  if (!last) return (days[0] as PlanDay).id;
+  if (!last) return whenEmpty === undefined ? (days[0] as PlanDay).id : whenEmpty;
   const i = days.findIndex((d) => d.id === baseOf(last.planDayId as number));
   return (days[(i + 1) % days.length] as PlanDay).id;
 }

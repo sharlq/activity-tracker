@@ -9,7 +9,12 @@ export const PHONE_IDS_FROM = 100_000_000;
  * SQL for the id of a row added on the PC: one past its highest. Left to itself SQLite goes past
  * the phone's ids, and the next workout from there would land on the row.
  */
-export const nextPcId = (table: 'workouts' | 'workout_sets'): string => `(SELECT COALESCE(MAX(id), 0) + 1 FROM ${table} WHERE id < ${PHONE_IDS_FROM})`;
+export const nextPcId = (table: 'workouts' | 'workout_sets'): string => {
+  // Reusing a deleted workout's id could direct a delayed deletion at a new session.
+  const highest = (name: string) => `(SELECT COALESCE(MAX(id), 0) FROM ${name} WHERE id < ${PHONE_IDS_FROM})`;
+  const last = table === 'workouts' ? `MAX(${highest(table)}, ${highest('deleted_workouts')})` : highest(table);
+  return `(${last} + 1)`;
+};
 /** The settings row holding corrections the gym app hasn't taken yet. */
 export const SET_FIXES_KEY = 'gym.setFixes';
 
@@ -27,10 +32,21 @@ export interface FixableSet {
   at: number | null;
 }
 
+/** A set as corrected. The optional ones are only for a set added here that has them. */
+export interface FixedSet {
+  num: number;
+  exercise: string;
+  weight: number | null;
+  reps: number | null;
+  rpe?: number;
+  seconds?: number;
+  distance?: number;
+}
+
 /** What to change in one workout. A set it doesn't have yet is added, if the PC made its id. */
 export interface SetFix {
   workoutId: number;
-  sets: { num: number; exercise: string; weight: number | null; reps: number }[];
+  sets: FixedSet[];
   removed: number[];
   /** The date it was really on. */
   day?: string;
@@ -81,7 +97,7 @@ export function applySetFix<S extends FixableSet>(sets: readonly S[], fix: SetFi
       const mine = sets.filter((s) => same(s.exercise, f.exercise));
       const position = mine[0]?.position ?? Math.max(0, ...out.map((s) => s.position)) + 1;
       const setNo = Math.max(0, ...out.filter((s) => same(s.exercise, f.exercise)).map((s) => s.setNo)) + 1;
-      out.push({ num: f.num, exercise: mine[0]?.exercise ?? f.exercise, position, setNo, reps: f.reps, weight: f.weight, rpe: null, seconds: null, distance: null, flag: null, at: null });
+      out.push({ num: f.num, exercise: mine[0]?.exercise ?? f.exercise, position, setNo, reps: f.reps, weight: f.weight, rpe: f.rpe ?? null, seconds: f.seconds ?? null, distance: f.distance ?? null, flag: null, at: null });
     }
     // Else it was removed on the phone since: it stays gone.
   }
@@ -103,7 +119,7 @@ export function queueFix(waiting: readonly SetFix[], fix: SetFix): SetFix[] {
   const merged: SetFix = {
     ...old,
     ...fix,
-    sets: [...old.sets.filter((s) => !fix.removed.includes(s.num) && !fix.sets.some((n) => n.num === s.num)), ...fix.sets],
+    sets: [...old.sets.filter((s) => !fix.removed.includes(s.num) && !fix.sets.some((n) => n.num === s.num)), ...fix.sets.map((n) => ({ ...old.sets.find((s) => s.num === n.num), ...n }))],
     removed: [...new Set([...old.removed.filter((n) => !fix.sets.some((s) => s.num === n)), ...fix.removed])],
   };
   return waiting.map((f) => (f === old ? merged : f));

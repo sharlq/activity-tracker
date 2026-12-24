@@ -1,5 +1,4 @@
-// Orders for رقيب (#/orders): type what you want done ("log machboos for lunch", "move tomorrow's
-// gym to 6"), and the PC does it through Claude Code as soon as it's on (tracker/src/orders.ts).
+// Phone orders wait on Convex until the PC opts in and polls (tracker/src/orders.ts).
 // The list shows each order's state and Claude's reply, live from Convex.
 import type { ConvexClient } from 'convex/browser';
 import type { FunctionReturnType } from 'convex/server';
@@ -56,7 +55,7 @@ export function ordersScreen(list: OrderList, ctx: OrdersCtx): HTMLElement[] {
   const send = async () => {
     const text = box.value.trim();
     if (!text) return box.focus();
-    if (await attempt(() => ctx.client.mutation(api.orders.add, { key: ctx.key, text }), 'Sent: the PC will do it when it’s on')) box.value = '';
+    if (await attempt(() => ctx.client.mutation(api.orders.add, { key: ctx.key, text }), 'Queued for the PC')) box.value = '';
   };
   box.onkeydown = (e) => {
     if (e.key === 'Enter' && (e.ctrlKey || e.metaKey)) void send();
@@ -66,7 +65,7 @@ export function ordersScreen(list: OrderList, ctx: OrdersCtx): HTMLElement[] {
     h(
       'main',
       { class: 'pad-x stack' },
-      h('p', { class: 'muted small' }, 'Tell رقيب what to do. Claude does it on the PC as soon as the PC is on, and its reply shows here.'),
+      h('p', { class: 'muted small' }, 'Ask to add a task, goal, plan block, meal or activity. Requests wait on Convex until phone orders are enabled on the PC. Claude Code processes them and replies here.'),
       box,
       h('button', { class: 'btn primary big', onclick: () => void send() }, 'Send'),
       list.length ? h('ul', { class: 'orders' }, ...list.map((o) => item(o, ctx))) : h('p', { class: 'muted' }, 'No orders yet.'),

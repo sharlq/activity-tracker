@@ -543,7 +543,8 @@ export function parseDemoArgs(args: string[]): { reset: boolean; tabs: string[];
   return { reset, tabs, port, open };
 }
 
-export async function runDemo(args: string[]): Promise<number> {
+// Cookies ignore ports. Use a separate loopback name when comparing two demos.
+export async function runDemo(args: string[], host: typeof DEMO_HOST | 'raqib-today.localhost' = DEMO_HOST): Promise<number> {
   const options = parseDemoArgs(args);
   // Everything below reads these when called, so the real folder, categories and Claude logs are never touched.
   process.env['ACTIVITY_TRACKER_HOME'] = DEMO_DIR;
@@ -570,7 +571,7 @@ export async function runDemo(args: string[]): Promise<number> {
   const dbPath = join(DEMO_DIR, 'data.db');
   const journal = new Journal(dbPath);
   const token = randomBytes(24).toString('hex');
-  const hostNames = [DEMO_HOST];
+  const hostNames = [host];
   const ui = createUi({ journal, dbPath, config, logger, token, testReminder: async () => {}, testEvening: async () => {}, demo: { tabs: options.tabs }, hostNames });
   const server = createApi(token, { onTab: () => {}, onEditor: () => {}, ui }, logger, hostNames);
   // A port in use (an earlier demo still open, or anything else) moves the demo to the next free one.
@@ -584,7 +585,7 @@ export async function runDemo(args: string[]): Promise<number> {
     }
   }
   if (!port) port = await listen(server, 0);
-  const url = `http://${DEMO_HOST}:${port}/ui/login?key=${token}&go=${options.tabs[0]}`;
+  const url = `http://${host}:${port}/ui/login?key=${token}&go=${options.tabs[0]}`;
   console.log(`Demo profile at ${url}`);
   console.log(`Tabs: ${options.tabs.join(', ')}. Nothing is recorded. Ctrl+C to stop.`);
   if (options.open) {

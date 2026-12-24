@@ -65,6 +65,7 @@ export interface HeartView {
   sleep: SleepDetail[];
   /** Workouts that day without a start time, so no heart rate can be read for them. */
   untimed: string[];
+  missingTimes: Pick<Workout, 'id' | 'name' | 'day' | 'start' | 'minutes' | 'source'>[];
 }
 
 export function connectionOf(journal: Journal, dir = dataDir()): FitbitConnection {
@@ -149,7 +150,8 @@ export function buildHeart(journal: Journal, date: string, dir = dataDir()): Hea
   const max = maxHrOf(journal);
   const days = new Map(journal.wearable.days(from, date).map((d) => [d.day, d]));
   const eaten = new Map(journal.foodTotalsBetween(from, date).map((d) => [d.day, d]));
-  const { sessions, untimed } = heartSessions(journal.workouts(date), journal.wearable.workoutHearts(date, date), journal.wearable.sessions(date, date), max.maxHr, days.get(date)?.series ?? null);
+  const workouts = journal.workouts(date);
+  const { sessions, untimed } = heartSessions(workouts, journal.wearable.workoutHearts(date, date), journal.wearable.sessions(date, date), max.maxHr, days.get(date)?.series ?? null);
   const heartDay = (d: WearableDay): HeartDay => {
     const { series, zones: _googleZones, ...rest } = d;
     const e = eaten.get(d.day);
@@ -165,6 +167,8 @@ export function buildHeart(journal: Journal, date: string, dir = dataDir()): Hea
     sessions,
     sleep: journal.wearable.sleepDetails(date, date),
     untimed,
+    missingTimes: workouts.filter((w) => w.start === null || !w.minutes)
+      .map(({ id, name, day, start, minutes, source }) => ({ id, name, day, start, minutes, source })),
   };
 }
 
@@ -221,6 +225,7 @@ export async function heartRoutes(
     return true;
   }
   if (method === 'POST' && route === '/fitbit/sync') {
+    if (journal.get('privacy.off.fitbit') === true) throw new HttpError(409, 'Turn on Fitbit in Settings to sync');
     const running = sync?.('asked from the window', 0) ?? null;
     if (running) await running;
     send(response, 200, connectionOf(journal));

@@ -14,8 +14,10 @@ import type { ScreenSource, ScreenWindow } from './screens.ts';
 import { rememberVisibleTabs, screenSources } from './screens.ts';
 import { createApi, listen } from './api.ts';
 import { backupFolder, backUp } from './backup.ts';
-import { GYM_PULL_EVERY_MS, gymSyncer } from './gymSync.ts';
-import { FITBIT_SYNC_EVERY_MS, fitbitSyncer } from './googleHealth.ts';
+import { gymSyncer, pushToGym } from './gymSync.ts';
+import { ORDER_POLL_MS, orderTaker, takeOrders } from './orders.ts';
+import { FITBIT_SYNC_EVERY_MS, fitbitSyncer, syncGoogleHealth } from './googleHealth.ts';
+import { privacyControls } from './privacy.ts';
 import type { BrowserTab } from './browser.ts';
 import { domainOf, rememberTab } from './browser.ts';
 import type { Config } from './config.ts';
@@ -29,7 +31,8 @@ import { EventMerger } from './merger.ts';
 import type { SystemProbe } from './sampler.ts';
 import { sample } from './sampler.ts';
 import { Store } from './store.ts';
-import type { Reminder } from './journal.ts';
+import { reminderToast, testReminder } from './reminderToast.ts';
+export { reminderToast } from './reminderToast.ts';
 import { Journal } from './journal.ts';
 import type { Page } from './launch.ts';
 import { BACK_WINDOW_SIZE, loginUrl } from './launch.ts';
@@ -39,7 +42,7 @@ import type { PlanComparison } from './dayPlan.ts';
 import { dayKey, detectReturn, dueSlot, eveningDue, morningDue, projectReminderDue } from './planner.ts';
 import type { ProjectOverview } from './projects.ts';
 import { unanswered } from './projects.ts';
-import { union } from './report/index.ts';
+import { complement, type Interval } from './report/index.ts';
 import type { PhoneAccess } from './phone.ts';
 import { createPhoneAccess } from './phone.ts';
 import { recordRides } from './rides.ts';
@@ -74,16 +77,6 @@ export function duration(ms: number): string {
   const minutes = Math.round(ms / 60_000);
   const h = Math.floor(minutes / 60);
   return h === 0 ? `${minutes}m` : `${h}h${String(minutes % 60).padStart(2, '0')}m`;
-}
-
-export function reminderToast(reminder: Reminder, slot: number, now: number): Toast {
-  const late = now - slot > 5 * 60_000;
-  return {
-    title: reminder.text,
-    lines: [late ? `Was due at ${clock(slot)}` : `رقيب · ${clock(slot)}`],
-    reminder: true,
-    actions: [{ kind: 'snooze' }, { kind: 'dismiss', label: 'Done' }],
-  };
 }
 
 /** "Anatomy exam, Side project app and 2 more". */
@@ -150,6 +143,8 @@ export interface ServiceOptions {
   onStopRequested?: () => void;
   /** Shows notifications. Without it, reminders and the evening log stay quiet. */
   notifier?: Notifier;
+  /** The Done button's address is registered (reminderDone.ts), so reminders can record when it's pressed. */
+  recordDone?: boolean;
   /** Opens رقيب's window at an address (the morning page, the welcome-back page). */
   openWindow?: (url: string, size?: readonly [number, number]) => void;
   /** Reads which apps are playing sound. Without it, background audio isn't recorded. */
@@ -158,15 +153,30 @@ export interface ServiceOptions {
   screens?: ScreensProbe;
   /** Makes a copy of the database each day (see backup.ts). Off unless asked for. */
   backups?: boolean;
-  /** Sends the plan and workouts to the gym app at start and when the window opens (gymSync.ts). Off unless asked for. */
+  /** Enables nightly workout sync and daytime phone event imports. */
   gymSync?: boolean;
   /** Brings in the band's data from Google Health every half hour and when the window opens (googleHealth.ts). Off unless asked for. */
   fitbitSync?: boolean;
+  /** Runs orders sent from the phone through Claude Code, checking every minute (orders.ts). Off unless asked for. */
+  orders?: boolean;
 }
 
 export function dbPath(): string {
   return join(dataDir(), 'data.db');
 }
+
+/** Routine prompts held back during a focus session, each with the day it was due. */
+type HeldPage = 'morning' | 'evening' | 'projects';
+interface Held {
+  pages: Partial<Record<HeldPage, string>>;
+  breaks: Interval[];
+  /** When the session last seen running stops by itself, and whether it was open-ended. */
+  expires: number | null;
+  open: boolean;
+}
+const FOCUS_HELD_KEY = 'state.focusHeld';
+const noneHeld = (): Held => ({ pages: {}, breaks: [], expires: null, open: false });
+const readHeld = (saved: unknown): Held => ({ ...noneHeld(), ...(saved as Partial<Held> | undefined) });
 
 export function startService(
   config: Config,
@@ -294,8 +304,8 @@ export function startService(
     }
   };
 
-  const pageUrl = (page: Page, away?: { start: number; end: number }): string | null =>
-    apiPort === null || options.apiToken === undefined ? null : loginUrl(apiPort, options.apiToken, page, undefined, away);
+  const pageUrl = (page: Page, away?: { start: number; end: number }, date?: string): string | null =>
+    apiPort === null || options.apiToken === undefined ? null : loginUrl(apiPort, options.apiToken, page, date, away);
 
   const show = (toast: Toast, what: string): Promise<void> =>
     options.notifier
@@ -334,11 +344,17 @@ export function startService(
     );
   };
 
-  /** Asks what you were doing while away, unless you've logged it already. */
-  const askAboutAway = (away: { start: number; end: number }, mode: BackMode): void => {
-    const logged = union(journal.entriesBetween(away.start, away.end).map((e) => ({ start: Math.max(e.start, away.start), end: Math.min(e.end, away.end) })));
-    const loggedMs = logged.reduce((s, i) => s + (i.end - i.start), 0);
-    if (loggedMs >= 0.9 * (away.end - away.start)) return;
+  /** Preserve the 90% rule, and never ask about private time or tiny leftover gaps. */
+  const promptGaps = (away: Interval, minimum: number): Interval[] => {
+    const covered = [...journal.entriesBetween(away.start, away.end), ...journal.privateTimesBetween(away.start, away.end)];
+    const remaining = complement(covered, away.start, away.end);
+    if (remaining.reduce((sum, i) => sum + (i.end - i.start), 0) <= 0.1 * (away.end - away.start)) return [];
+    return remaining.filter((i) => i.end - i.start >= minimum);
+  };
+  const askAboutAway = (away: Interval, mode: BackMode, minimum: number): void => {
+    const gaps = promptGaps(away, minimum);
+    const first = gaps[0];
+    if (!first) return;
     const url = pageUrl('back', away);
     if (!url) return;
     logger.info(`Back after ${duration(away.end - away.start)}; asking by ${mode}`);
@@ -348,7 +364,8 @@ export function startService(
       void show(
         {
           title: 'Welcome back',
-          lines: [`You were away ${clock(away.start)}–${clock(away.end)} (${duration(away.end - away.start)})`, 'What were you doing?'],
+          lines: [gaps.length === 1 ? `Time to review · ${clock(first.start)}–${clock(first.end)} (${duration(first.end - first.start)})`
+            : `${gaps.length} gaps to review`, 'What were you doing?'],
           url,
           actions: [{ kind: 'open', label: 'Log it', url }, { kind: 'dismiss', label: 'Later' }],
         },
@@ -357,6 +374,42 @@ export function startService(
     }
   };
 
+  // Never delay a reminder the user scheduled. Combine routine prompts after focus instead.
+  // What waits is saved as it is held back: its day is already marked as shown, so a restart
+  // would otherwise lose it.
+  let held = readHeld(journal.get(FOCUS_HELD_KEY));
+  let heldSaved = JSON.stringify(held);
+  const saveHeld = (): void => {
+    const next = JSON.stringify(held);
+    if (next === heldSaved) return;
+    journal.set(FOCUS_HELD_KEY, held);
+    heldSaved = next;
+  };
+  const hold = (page: HeldPage, at: number): void => {
+    held.pages[page] = dayKey(at);
+    saveHeld();
+  };
+  /** One message for everything held back, or for a timer that ran out. */
+  const finishFocus = (at: number, minimum: number, asks: boolean): void => {
+    const today = dayKey(at);
+    const { pages, breaks, expires, open } = held;
+    // An evening log is still worth filling in the next day. The rest is about its own day only.
+    const evening = pages.evening === today || pages.evening === dayKey(shiftDay(at, -1)) ? pages.evening : undefined;
+    const titles = [
+      ...(pages.morning === today ? ['morning'] : []),
+      ...(evening ? [evening === today ? 'evening log' : 'yesterday’s evening log'] : []),
+      ...(pages.projects === today ? ['projects'] : []),
+      ...(asks && breaks.some((away) => dayKey(away.end) === today && promptGaps(away, minimum).length) ? ['unlogged time'] : []),
+    ];
+    const ranOut = expires !== null && at >= expires && dayKey(expires) === today;
+    held = noneHeld();
+    saveHeld();
+    if (!titles.length && !ranOut) return;
+    const url = pageUrl(evening ? 'evening' : pages.morning === today ? 'morning' : 'today', undefined, evening && evening !== today ? evening : undefined);
+    const line = titles.length ? 'Ready to review · ' + titles.join(', ')
+      : open ? 'Open-ended sessions stop after 4 hours. Your task is still open.' : 'Your timer is up. Your task is still open.';
+    void show({ title: 'Focus session finished', lines: [line], ...(url ? { url } : {}) }, 'focus');
+  };
   /** Reminders, the morning page, the evening log, and asking about time away. Never lets a failure reach the tracking loop. */
   const plan = (at: number, locked: boolean, lastInputAt: number, tickGap: boolean, paused: boolean): void => {
     try {
@@ -369,11 +422,35 @@ export function startService(
         const slot = dueSlot(reminder, at);
         if (slot === null) continue;
         journal.markFired(reminder.id, at); // First, so a slow or failed toast never repeats.
-        void show(reminderToast(reminder, slot, at), 'reminder');
+        const key = options.recordDone && options.notifier ? journal.addReminderFire(reminder.id, slot, at) : undefined;
+        void show(reminderToast(reminder, slot, at, key), 'reminder');
       }
 
       const state = readState(journal);
+      const askOnReturn = settings.back.mode !== 'off' && !journal.breakPauseUntil(at);
       const present = at - lastInputAt < PRESENT_MS;
+      const focus = journal.focusSession(at);
+      if (focus) {
+        held.expires = focus.expires;
+        held.open = focus.ends === null;
+        if (morningDue(settings, state, at, present) && options.openWindow) {
+          hold('morning', at);
+          journal.set('state.morningShown', dayKey(at));
+        }
+        if (eveningDue(settings, state, at, present) && options.notifier) {
+          hold('evening', at);
+          journal.set('state.eveningShown', dayKey(at));
+        }
+        if (projectReminderDue(settings, state, at, present) && options.notifier) {
+          if (projectReminderToast(journal.projectOverviews(dayKey(at), journal.neglectAfterDays(), 'active'), null)) hold('projects', at);
+          journal.set('state.projectsReminded', dayKey(at));
+        }
+        if (returned.away && !paused && askOnReturn) held.breaks.push({ start: returned.away.start, end: returned.away.end });
+        saveHeld();
+        return;
+      }
+      // Just after a restart the page has no address yet: wait for it, so the message can open it.
+      if (apiPort !== null || options.apiToken === undefined) finishFocus(at, settings.gaps.minMinutes * 60_000, askOnReturn);
       // The morning page and the evening log ask about the gaps themselves.
       let askedAlready = false;
       if (morningDue(settings, state, at, present)) {
@@ -401,7 +478,9 @@ export function startService(
           void show(toast, 'projects');
         }
       }
-      if (returned.away && !askedAlready && !paused && settings.back.mode !== 'off') askAboutAway(returned.away, settings.back.mode);
+      if (returned.away && !askedAlready && !paused && askOnReturn) {
+        askAboutAway(returned.away, settings.back.mode, settings.gaps.minMinutes * 60_000);
+      }
       plannerFailing = false;
     } catch (error) {
       if (!plannerFailing) logger.error('Planner failed', error);
@@ -444,7 +523,10 @@ export function startService(
   };
 
   // The band's data, every half hour (quietly nothing until it's set up).
-  const syncFitbit = options.fitbitSync === true ? fitbitSyncer(dbPath(), dataDir(), logger) : null;
+  const privacy = privacyControls(journal, dataDir(), options, () => failing ? 'error' : wasLocked ? 'locked' : 'recording');
+  const fitbit = options.fitbitSync === true ? fitbitSyncer(dbPath(), dataDir(), logger, Date.now,
+    (file, dir) => privacy.monitor('fitbit', () => syncGoogleHealth(file, dir), (r) => !r.problems.length)) : null;
+  const syncFitbit = (why: string, gap?: number) => fitbit && privacy.enabled('fitbit') ? fitbit(why, gap) : null;
 
   // One copy of the database a day, taken on the first tick of the day.
   let backedUpDay: string | null = null;
@@ -538,6 +620,7 @@ export function startService(
   let api: Server | null = null;
   let phone: PhoneAccess | null = null;
   let gymTimer: ReturnType<typeof setInterval> | undefined;
+  let orderTimer: ReturnType<typeof setInterval> | undefined;
   if (options.apiToken !== undefined) {
     // The phone listener hands its requests to the same window code; bound once both exist.
     let forPhone: ReturnType<typeof createUi> | null = null;
@@ -555,8 +638,13 @@ export function startService(
       config,
       logger,
       token: options.apiToken,
-      ...(syncFitbit ? { syncFitbit } : {}),
-      testReminder: (reminder) => show(reminderToast(reminder, Date.now(), Date.now()), 'reminder'),
+      privacy,
+      onWindowOpen: () => {
+        syncGym?.('window opened');
+        syncFitbit('window opened');
+      },
+      ...(fitbit ? { syncFitbit } : {}),
+      testReminder: (reminder) => testReminder(reminder, options.notifier, logger),
       testEvening: () => sendEvening(Date.now()),
       testProjectReminder: async () => {
         const at = Date.now();
@@ -566,20 +654,25 @@ export function startService(
       },
     });
     // The window asks for /status as it loads, so that is when it has opened.
-    const syncGym = options.gymSync === true ? gymSyncer(dbPath(), dataDir(), logger) : null;
+    const gym = gymSyncer(dbPath(), dataDir(), logger, Date.now,
+      (file, target, syncOptions) => privacy.monitor('gym', () => pushToGym(file, target, syncOptions),
+        (r) => r.fixes !== null && r.rides !== null && r.apps !== null));
+    const syncGym = options.gymSync === true ? (why: string) => privacy.enabled('gym') ? gym(why) : null : null;
     syncGym?.('start');
-    // Workouts and car rides from the phone come in while the PC is on, not only when the window opens.
-    if (syncGym) gymTimer = setInterval(() => void syncGym('every half hour'), GYM_PULL_EVERY_MS);
-    const uiAndSync: typeof ui = (request, response, port) => {
-      if (request.method === 'GET' && request.url?.split('?')[0] === '/v1/ui/status') {
-        syncGym?.('window opened');
-        syncFitbit?.('window opened');
-      }
-      return ui(request, response, port);
-    };
-    forPhone = uiAndSync;
+    // Check local time after wake as well as at 23:55. Only due jobs contact Convex.
+    if (syncGym) gymTimer = setInterval(() => void syncGym('timer'), 30_000);
+    // Orders sent from the phone while the PC was off run as soon as it's on, then within a minute of arriving.
+    const ordersEnabled = () => privacy.enabled('orders');
+    const pollOrders = orderTaker(dataDir(), logger, {
+      take: (target, run) => privacy.monitor('orders', () => takeOrders(target, run, { enabled: ordersEnabled }), (r) => !r.failed),
+    });
+    if (options.orders === true) {
+      if (ordersEnabled()) void pollOrders('start');
+      orderTimer = setInterval(() => { if (ordersEnabled()) void pollOrders('every minute'); }, ORDER_POLL_MS);
+    }
+    forPhone = ui;
     phone.start().catch((error: unknown) => logger.error('Phone access did not start', error));
-    api = createApi(options.apiToken, { onTab: receiveTab, onEditor: receiveEditor, onAudibleTabs: receiveAudibleTabs, onVisibleTabs: receiveVisibleTabs, ui: uiAndSync }, logger);
+    api = createApi(options.apiToken, { onTab: receiveTab, onEditor: receiveEditor, onAudibleTabs: receiveAudibleTabs, onVisibleTabs: receiveVisibleTabs, ui }, logger);
     listen(api, config.api.port).then(
       (port) => {
         logger.info(`API listening on 127.0.0.1:${port}`);
@@ -610,6 +703,7 @@ export function startService(
       clearInterval(audioTimer);
       clearInterval(timer);
       clearInterval(gymTimer);
+      clearInterval(orderTimer);
       store.close();
       journal.close();
       logger.info('Stopped');

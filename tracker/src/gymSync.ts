@@ -1,14 +1,16 @@
-// Sends رقيب's training plan and workout history up to the gym app (gym/, on Convex), so the
-// phone always has what the PC knows. It runs when رقيب starts and when its window opens,
-// and only once gym-sync.json in the data folder says where to send it:
+// Exchange workout changes nightly at 23:55 local time. Rides and app events
+// keep their own daytime schedule. Both use gym-sync.json in the data folder:
 //
 //   { "url": "https://your-deployment.convex.cloud", "syncKey": "the SYNC_KEY you set in Convex" }
 //
 // Safe to repeat: the plan goes up only the first time (after that the phone owns plans),
-// PC workouts are matched by their id, and workouts logged on the phone are never touched.
+// PC workouts are matched by their id, and workouts logged on the phone are only touched by
+// corrections you make to them here (sendSetFixes).
 // Workouts logged on the phone come back down first (pullFromGym), under the phone's own
 // ids (100,000,000 and up), so they show here and the PC's suggestions count them.
 import Database from 'better-sqlite3';
+import { createHash } from 'node:crypto';
+import { dayKey } from './planner.ts';
 import { existsSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import type { Logger } from './logger.ts';
@@ -16,6 +18,8 @@ import type { RideEvent } from './rides.ts';
 import { recordRideEvents } from './rides.ts';
 import type { AppEvent } from './phoneApps.ts';
 import { recordAppEvents } from './phoneApps.ts';
+import type { SetFix } from './setFixes.ts';
+import { applyWorkoutFix, fixesFrom, PHONE_IDS_FROM, SET_FIXES_KEY } from './setFixes.ts';
 
 export const GYM_SYNC_FILE = 'gym-sync.json';
 
@@ -56,7 +60,7 @@ export function restFrom(name: string, note: string | null, laterSlot: boolean):
 type Row = Record<string, unknown>;
 
 /** Ids the gym app gives what's logged there start here; below it is the PC's own. */
-export const GYM_FIRST_NUM = 100_000_000;
+export const GYM_FIRST_NUM = PHONE_IDS_FROM;
 /** The settings row holding the last phone change already pulled (ms). */
 export const GYM_PULLED_KEY = 'gym.pulledUntil';
 /** The time slot a session finished on the phone is logged as. */
@@ -98,9 +102,11 @@ export function collectForGym(dbFile: string) {
     };
 
     const sets = all('SELECT * FROM workout_sets ORDER BY workout_id, position, set_no, id');
-    const logs = all('SELECT * FROM exercise_logs');
+    const logs = all('SELECT * FROM exercise_logs ORDER BY workout_id, exercise');
     const workouts = all(`SELECT * FROM workouts WHERE id < ${GYM_FIRST_NUM} ORDER BY id`).map((w) => ({
-      num: w['id'] as number, day: w['day'] as string, start: (w['start_ms'] as number | null) ?? null, end: null, name: w['name'] as string,
+      num: w['id'] as number, day: w['day'] as string, start: (w['start_ms'] as number | null) ?? null,
+      end: w['finished'] && typeof w['start_ms'] === 'number' && typeof w['minutes'] === 'number'
+        ? w['start_ms'] + Math.round(w['minutes'] * 60000) : null, name: w['name'] as string,
       kind: w['kind'] as string, minutes: (w['minutes'] as number | null) ?? null, calories: (w['calories'] as number | null) ?? null,
       note: (w['note'] as string | null) ?? null, source: w['source'] as string, externalId: (w['external_id'] as string | null) ?? null,
       planDayNum: (w['plan_day_id'] as number | null) ?? null,
@@ -190,6 +196,7 @@ export function applyGymWorkouts(dbFile: string, workouts: GymWorkout[]): { save
     const moveSlot = db.prepare('UPDATE entries SET start_ms = ?, end_ms = ? WHERE id = ?');
     const loggedByHand = db.prepare('SELECT 1 FROM entries WHERE workout_id IS NULL AND category = ? AND start_ms < ? AND end_ms > ? LIMIT 1');
     const addSlot = db.prepare('INSERT INTO entries (start_ms, end_ms, label, category, created_ms, workout_id) VALUES (?, ?, ?, ?, ?, ?)');
+    const standIn = db.prepare('SELECT id FROM plan_days WHERE name = ? AND alternative_to IS NOT NULL');
     const dropSlot = db.prepare('DELETE FROM entries WHERE workout_id = ?');
     const logSlot = (w: GymWorkout) => {
       if (w.start === null || w.end === null || w.end <= w.start) return; // not finished yet
@@ -197,31 +204,94 @@ export function applyGymWorkouts(dbFile: string, workouts: GymWorkout[]): { save
       if (slot) moveSlot.run(w.start, w.end, slot.id);
       else if (!loggedByHand.get(GYM_SLOT_CATEGORY, w.end, w.start)) addSlot.run(w.start, w.end, GYM_SLOT_LABEL, GYM_SLOT_CATEGORY, Date.now(), w.num);
     };
+    const deleted = db.prepare('SELECT 1 FROM deleted_workouts WHERE id = ?');
+    const dropHeart = db.prepare('DELETE FROM workout_heart WHERE workout_id = ?');
     db.transaction(() => {
-      for (const w of workouts) {
+      const row = db.prepare('SELECT value FROM settings WHERE key = ?').get(SET_FIXES_KEY) as { value: string } | undefined;
+      const fixes = fixesFrom(row ? JSON.parse(row.value) : null);
+      for (const sent of workouts) {
+        // Corrections made here that the phone hasn't taken yet still hold.
+        const fix = fixes.find((f) => f.workoutId === sent.num);
+        const w = fix && !sent.deleted ? applyWorkoutFix(sent, fix) : sent;
         until = Math.max(until ?? 0, w.updatedAt);
         // Only the phone's own ids: a PC workout is never overwritten from there.
-        if (w.num < GYM_FIRST_NUM) continue;
+        if (w.num < GYM_FIRST_NUM || deleted.get(w.num)) continue;
         if (w.deleted) {
           removed += drop(w.num);
           dropSlot.run(w.num);
+          dropHeart.run(w.num);
           continue;
         }
         drop(w.num);
         // Minutes from the start and finish, when the phone didn't give any.
         const minutes = w.minutes ?? (w.start !== null && w.end !== null && w.end > w.start ? Math.round((w.end - w.start) / 60_000) : null);
-        addWorkout.run({ ...w, id: w.num, minutes, externalId: null, source: 'gym' });
+        // A stand-in day (Lower B · Football) was made on each side with its own id: same name, same day.
+        const planDayNum = w.planDayNum !== null && w.planDayNum >= GYM_FIRST_NUM ? ((standIn.get(w.name) as { id: number } | undefined)?.id ?? w.planDayNum) : w.planDayNum;
+        addWorkout.run({ ...w, planDayNum, id: w.num, minutes, externalId: null, source: 'gym' });
         for (const s of w.sets) addSet.run({ ...s, workout: w.num });
         for (const l of w.logs) addLog.run(w.num, l.exercise, l.formReset ? 1 : 0, l.note);
         logSlot(w);
         saved++;
       }
       if (until !== null) db.prepare('INSERT OR REPLACE INTO settings (key, value) VALUES (?, ?)').run(GYM_PULLED_KEY, JSON.stringify(until));
-    })();
+    }).immediate();
     return { saved, removed, until };
   } finally {
     db.close();
   }
+}
+
+/** The phone may be offline or still running an older deployment. Retry only unacknowledged deletions. */
+export async function sendWorkoutDeletions(dbFile: string, target: GymTarget, options: { fetch?: Fetch } = {}): Promise<number> {
+  const db = new Database(dbFile, { fileMustExist: true });
+  try {
+    const pending = db.prepare('SELECT id AS num, created_ms AS createdAt FROM deleted_workouts WHERE acknowledged = 0 ORDER BY id')
+      .all() as { num: number; createdAt: number }[];
+    const ack = db.prepare('UPDATE deleted_workouts SET acknowledged = 1 WHERE id = ? AND created_ms = ?');
+    let count = 0;
+    for (let i = 0; i < pending.length; i += 40) {
+      const deletions = pending.slice(i, i + 40);
+      const result = await convexMutation(target, 'sync:deleteWorkouts', { deletions }, options.fetch);
+      if (!Array.isArray(result)) throw new Error('Gym did not acknowledge workout deletions');
+      db.transaction(() => {
+        for (const d of deletions) if (result.includes(d.num)) count += ack.run(d.num, d.createdAt).changes;
+      }).immediate();
+    }
+    if (count !== pending.length) throw new Error('Workout identity mismatch during gym sync');
+    return count;
+  } finally {
+    db.close();
+  }
+}
+
+/** Corrections made here to workouts logged on the phone, sent up; they wait here until it takes them. */
+export async function sendSetFixes(dbFile: string, target: GymTarget, options: { fetch?: Fetch } = {}): Promise<number> {
+  const read = (db: Database.Database): SetFix[] => {
+    const row = db.prepare('SELECT value FROM settings WHERE key = ?').get(SET_FIXES_KEY) as { value: string } | undefined;
+    return fixesFrom(row ? JSON.parse(row.value) : null);
+  };
+  let db = new Database(dbFile, { readonly: true, fileMustExist: true });
+  let fixes: SetFix[];
+  try {
+    fixes = read(db);
+  } finally {
+    db.close();
+  }
+  if (!fixes.length) return 0;
+  await convexMutation(target, 'sync:fixSets', { fixes }, options.fetch);
+  // Keep what was corrected again while these were on their way.
+  const sent = new Set(fixes.map((f) => JSON.stringify(f)));
+  db = new Database(dbFile, { fileMustExist: true });
+  db.pragma('busy_timeout = 5000');
+  try {
+    db.transaction(() => {
+      const left = read(db).filter((f) => !sent.has(JSON.stringify(f)));
+      db.prepare('INSERT OR REPLACE INTO settings (key, value) VALUES (?, ?)').run(SET_FIXES_KEY, JSON.stringify(left));
+    }).immediate();
+  } finally {
+    db.close();
+  }
+  return fixes.length;
 }
 
 function pulledUntil(dbFile: string): number {
@@ -311,9 +381,15 @@ function applyPulled<E extends { receivedAt: number }>(dbFile: string, events: E
   }
 }
 
+// The phone can send events up to three days late (gym/convex/rides.ts).
+// A later page can still contain an end that old. An empty page advances no cursor.
+function eventsThrough(rows: readonly { receivedAt: number }[]): number {
+  return rows.reduce((last, row) => Math.max(last, row.receivedAt), 0) - 3 * 86_400_000;
+}
+
 /** Turns ride events from the gym app into Car entries here; the same events twice add nothing. */
 export function applyRideEvents(dbFile: string, events: GymRideEvent[], now = Date.now()): { added: number; until: number | null } {
-  return applyPulled(dbFile, events, RIDES_PULLED_KEY, (j, es) => recordRideEvents(j, es.map(({ kind, at }) => ({ kind, at })), now).added, now);
+  return applyPulled(dbFile, events, RIDES_PULLED_KEY, (j, es) => recordRideEvents(j, es, now, eventsThrough(es)).added, now);
 }
 
 /** The settings row holding the last app event already pulled (its receivedAt, ms). */
@@ -325,7 +401,7 @@ export interface GymAppEvent extends AppEvent {
 
 /** Turns app open/close events from the gym app into "Phone: <app>" entries here. */
 export function applyAppEvents(dbFile: string, events: GymAppEvent[], now = Date.now()): { added: number; until: number | null } {
-  return applyPulled(dbFile, events, APPS_PULLED_KEY, (j, es) => recordAppEvents(j, es.map(({ app, kind, at }) => ({ app, kind, at })), now).added, now);
+  return applyPulled(dbFile, events, APPS_PULLED_KEY, (j, es) => recordAppEvents(j, es, now, eventsThrough(es)).added, now);
 }
 
 function cursorOf(dbFile: string, key: string): number {
@@ -372,62 +448,128 @@ export interface GymSyncResult {
   rides: number | null;
   /** Phone app sessions made from what the iPhone sent; null when the gym app can't send them. */
   apps: number | null;
+  /** Corrected workouts sent to the phone; null when it couldn't take them yet. */
+  fixes: number | null;
   pulled: number;
   removed: number;
   planPushed: boolean;
+  /** Count sent for comparison this run, including retries. */
   workouts: number;
   added: number;
   updated: number;
 }
 
-export async function pushToGym(dbFile: string, target: GymTarget, options: { replacePlan?: boolean; fetch?: Fetch } = {}): Promise<GymSyncResult> {
-  const { saved: pulled, removed } = await pullFromGym(dbFile, target, options);
-  // Rides are extra: a gym app deployed before they existed mustn't stop the workout sync.
+type SyncOptions = { replacePlan?: boolean; full?: boolean; fetch?: Fetch; eventsOnly?: boolean };
+const fingerprint = (value: unknown) => createHash('sha256').update(JSON.stringify(value)).digest('hex');
+
+// Keep acknowledgements separate for each deployment. Never store a key in sync state.
+function syncState<T>(file: string, target: GymTarget, name: string, fallback: T, write?: T): T {
+  const db = new Database(file, { fileMustExist: true, readonly: write === undefined });
+  const key = 'gym.' + name + '.' + fingerprint(target.url);
+  try {
+    db.pragma('busy_timeout = 5000');
+    if (write !== undefined) {
+      db.prepare('INSERT OR REPLACE INTO settings (key, value) VALUES (?, ?)').run(key, JSON.stringify(write));
+      return write;
+    }
+    const row = db.prepare('SELECT value FROM settings WHERE key = ?').get(key) as { value: string } | undefined;
+    return row ? JSON.parse(row.value) as T : fallback;
+  } finally {
+    db.close();
+  }
+}
+
+export async function pushToGym(dbFile: string, target: GymTarget, options: SyncOptions = {}): Promise<GymSyncResult> {
+  // Rides and screen time stay current independently of the nightly workout exchange.
   const rides = await pullRidesFromGym(dbFile, target, options).catch(() => null);
   const apps = await pullAppsFromGym(dbFile, target, options).catch(() => null);
+  if (options.eventsOnly) return { rides, apps, fixes: 0, pulled: 0, removed: 0, planPushed: false, workouts: 0, added: 0, updated: 0 };
+  // Corrections go first, so the pull brings them back. An older gym app can't take them: they wait.
+  const deletions = await sendWorkoutDeletions(dbFile, target, options).catch(() => null);
+  const corrections = await sendSetFixes(dbFile, target, options).catch(() => null);
+  const fixes = deletions === null || corrections === null ? null : deletions + corrections;
+  const { saved: pulled, removed } = await pullFromGym(dbFile, target, options);
   const { plan, workouts } = collectForGym(dbFile);
-  const pushed = (await convexMutation(target, 'sync:pushPlan', { ...plan, replacePlan: options.replacePlan ?? false }, options.fetch)) as { planPushed: boolean };
+  const sent = syncState<Record<string, string>>(dbFile, target, 'sent.v1', {});
+  const save = () => syncState(dbFile, target, 'sent.v1', {}, sent);
+  const planHash = fingerprint(plan);
+  let planPushed = false;
+  if (options.full || options.replacePlan || sent['plan'] !== planHash) {
+    const result = await convexMutation(target, 'sync:pushPlan', { ...plan, replacePlan: options.replacePlan ?? false }, options.fetch) as { planPushed: boolean };
+    planPushed = result.planPushed;
+    sent['plan'] = planHash;
+    save();
+  }
+  const hashes = new Map(workouts.map(w => [w.num, fingerprint(w)]));
+  const pending = workouts.filter(w => options.full || hashes.get(w.num) !== sent[w.num]);
   let added = 0;
   let updated = 0;
-  for (let i = 0; i < workouts.length; i += 40) {
-    const r = (await convexMutation(target, 'sync:pushWorkouts', { workouts: workouts.slice(i, i + 40) }, options.fetch)) as { added: number; updated: number };
+  for (let i = 0; i < pending.length; i += 40) {
+    const batch = pending.slice(i, i + 40);
+    const r = (await convexMutation(target, 'sync:pushWorkouts', { workouts: batch }, options.fetch)) as { added: number; updated: number };
     added += r.added;
     updated += r.updated;
+    for (const w of batch) sent[w.num] = hashes.get(w.num)!;
+    save();
   }
-  return { rides, apps, pulled, removed, planPushed: pushed.planPushed, workouts: workouts.length, added, updated };
+  return { fixes, rides, apps, pulled, removed, planPushed, workouts: pending.length, added, updated };
 }
 
 /** How often opening the window may sync again: often enough to be current, not on every click. */
 export const GYM_SYNC_GAP_MS = 5 * 60_000;
-/** How often رقيب syncs on its own while it runs, for workouts and car rides from the phone. */
+/** Independent cadence for ride and app imports. */
 export const GYM_PULL_EVERY_MS = 30 * 60_000;
 
-/**
- * The sync as رقيب runs it: in the background, one at a time, at most once per gap, and
- * quietly off until gym-sync.json exists. Failures go to the log, never to the window.
- */
+/** Most recent local 23:55. Calendar arithmetic works over DST transitions. */
+export function workoutSlot(at: number): string {
+  const d = new Date(at);
+  d.setHours(23, 55, 0, 0);
+  if (d.getTime() > at) d.setDate(d.getDate() - 1);
+  return dayKey(d.getTime());
+}
+
 export function gymSyncer(dbFile: string, dir: string, logger: Logger, now: () => number = Date.now, push: typeof pushToGym = pushToGym) {
   let running = false;
   let lastStart = -Infinity;
+  let lastAttempt = -Infinity;
+  let lastSlot = '';
+  let deployment = '';
   let warned = false;
   return (why: string): Promise<void> | null => {
-    if (running || now() - lastStart < GYM_SYNC_GAP_MS) return null;
-    let target: GymTarget | null;
+    if (running) return null;
+    const at = now();
+    const slot = workoutSlot(at);
+    const eventsDue = at - lastStart >= (why === 'timer' ? GYM_PULL_EVERY_MS : GYM_SYNC_GAP_MS);
+    const canRetry = at - lastAttempt >= GYM_SYNC_GAP_MS;
+    if (!eventsDue && (slot <= lastSlot || !canRetry)) return null;
+    let target: GymTarget;
     try {
-      target = loadGymTarget(dir);
+      const configured = loadGymTarget(dir);
+      if (!configured) return null;
+      target = configured;
+      if (deployment !== target.url) {
+        // On first installation wait until tonight. Later restarts catch a missed night once.
+        lastSlot = syncState(dbFile, target, 'lastNight', '');
+        if (!lastSlot && slot < dayKey(at)) lastSlot = syncState(dbFile, target, 'lastNight', '', slot);
+        deployment = target.url;
+      }
     } catch (error) {
       if (!warned) logger.error('Gym sync is off', error);
       warned = true;
       return null;
     }
-    if (!target) return null;
+    const nightly = slot > lastSlot && canRetry;
+    if (!nightly && !eventsDue) return null;
     warned = false;
     running = true;
-    lastStart = now();
-    return push(dbFile, target).then(
-      (r) => logger.info(`Gym sync (${why}): ${r.pulled} from the phone${r.removed ? `, ${r.removed} removed` : ''}, ${r.workouts} workouts, ${r.added} added, ${r.updated} changed${r.planPushed ? ', plan sent' : ''}${r.rides ? `, ${r.rides} car ride${r.rides === 1 ? '' : 's'}` : ''}${r.rides === null ? ', car rides unavailable' : ''}${r.apps ? `, ${r.apps} phone app session${r.apps === 1 ? '' : 's'}` : ''}`),
-      (error: unknown) => logger.error(`Gym sync (${why}) failed`, error),
-    ).finally(() => {
+    lastStart = at;
+    if (nightly) lastAttempt = at;
+    const label = nightly ? 'nightly ' + slot : 'phone events, ' + why;
+    return push(dbFile, target, { eventsOnly: !nightly }).then((r) => {
+      if (nightly && r.fixes !== null) lastSlot = syncState(dbFile, target, 'lastNight', '', slot);
+      const detail = nightly ? `${r.pulled} from phone, ${r.removed} removed, ${r.workouts} sent, ${r.added} added, ${r.updated} changed, ${r.fixes ?? 'pending'} corrections, ` : '';
+      logger.info(`Gym sync (${label}): ${detail}${r.rides ?? 'unavailable'} rides, ${r.apps ?? 'unavailable'} phone sessions`);
+    }).catch((error: unknown) => logger.error(`Gym sync (${label}) failed`, error)).finally(() => {
       running = false;
     });
   };

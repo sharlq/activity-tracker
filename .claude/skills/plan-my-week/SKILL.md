@@ -1,6 +1,6 @@
 ---
 name: plan-my-week
-description: Plan or re-plan the user's week (or the rest of this week) in رقيب (Raqib), within their fixed rules: the job block Mon–Fri 07:00–16:00, Wednesday football 17:45–21:00, the gym closed on Fridays, no family visits planned. Use whenever the user asks to plan, propose, reshape, or fix their week or upcoming days ("propose a plan for next week", "plan the rest of this week", "move the gym", "redo Wednesday"), and before sending any proposal with `propose`.
+description: Plan or re-plan the user's week (or the rest of this week) in رقيب (Raqib), within their fixed rules: work hours Mon–Fri until 16:00 (planned in blocks to organize the work), Wednesday football 17:45–21:00, the gym closed on Fridays, no family visits planned. Use whenever the user asks to plan, propose, reshape, or fix their week or upcoming days ("propose a plan for next week", "plan the rest of this week", "move the gym", "redo Wednesday"), and before sending any proposal with `propose`.
 ---
 
 # Planning the user's week
@@ -11,7 +11,8 @@ A plan goes to رقيب as a **proposal**: aims for the week, and each day's aim
 
 Check every one before you send a proposal, and again after any change the user asks for.
 
-1. **The job block: Monday to Friday, 07:00–16:00.** Plan nothing in it. Evenings on job days start at 16:00 at the earliest; most blocks start from 17:30. The job band in the window comes from Settings; if it ever differs from this, ask which is right.
+1. **Work hours: Monday to Friday, online until 16:00.** They asked (Dec 2026) to have the work time written out in blocks to organize it: waking ~07:45, breakfast, standup 09:15, phone-away focus stretches (`work`), lunch around 14:00 (`meal`), getting ready and the commute out, then work from outside until 16:00. Nothing personal (gym, projects, social) goes before 16:00 on job days. The job band in the window comes from Settings; if it ever differs, ask which is right.
+   - **Exception: vacation from 2026-12-18 to 2027-01-04** (they wrote "4/1/2026", read as 4 January 2027; whether the 4th itself is off is not confirmed). No work blocks on these days; the before-16:00 limit does not apply. Remove this line once it has passed.
 2. **Wednesday football, every week.** Exactly these three blocks, and nothing else from 17:45 to 21:00:
    - `17:45–18:30` "Commute and get ready for football" (`commute`)
    - `18:30–20:30` "Football match" (`exercise`)
@@ -23,9 +24,11 @@ Check every one before you send a proposal, and again after any change the user 
 
 ## Habits to keep (unless they say otherwise)
 
-- **Worry slot and evening check-in, 22:00–22:20, every day** (`other`). It's their own habit.
-- **Bed by 00:15 before a work day**: a `23:45–00:15` "Wind down for bed" block (`sleep routine`) on Sunday to Thursday nights. They've been going to bed around 01:00, so move it earlier gradually, not all at once.
-- **Gym: a 4-day split** (Upper A, Lower A, Upper B, Lower B; `plan overview` lists them). Sessions are 75 minutes, at 17:30 on job days or in the afternoon on weekends. Keep at least a day between two leg days, and count Wednesday football as one. Their chosen week (Nov 2026): Mon Lower B, Tue Upper A, Wed football, Thu Upper B, Sat Lower A, Fri and Sun no gym. Lower B sits on Monday so legs are fresh for Wednesday; keep Tuesday free of leg work. The plan also has *Lower B · Football* (jumps, Nordics, Copenhagen planks), an option they can pick in Lower B's place; label the Monday block "Gym: Lower B" unless they say they're doing the football version. If four sessions don't fit, say so and propose three.
+- **Their real day (Dec 2026):** up around 07:45, standup 09:15, online until 16:00; in the afternoon they work from outside (places where they might see her), then the gym, then friends or other work, home around 23:00–24:00. Their main focus and energy is their relationship (see memory). Before planning, reflect on their state with them; give each afternoon outing one small thing of its own (AWS, Instagram) so a day counts whether or not they see her. Plan commutes (about 20 minutes a leg; their car rides log ~18 min) and a 30-minute shower after every gym session or match.
+- **Prayers:** don't plan them; they fit them through the day.
+- **Evening check-in when they get home** (`other`, 15 min): around 23:30, 21:30 on Wednesdays. It replaced the 22:00 slot, which didn't fit their real evenings.
+- **Bed by 00:30 before a work day for now**: a `23:50–00:30` "Wind down for bed" block (`sleep routine`) on Sunday to Thursday nights. They've been going to bed around 01:00 and get home late, so move it earlier gradually, toward 00:15, not all at once.
+- **Gym: a 4-day split** (Upper A, Lower A, Upper B, Lower B; `plan overview` lists them). Sessions take about 2 hours as they actually do them: around 18:30 on job days (after working from outside), early on Saturday (they don't work), in the afternoon on Sunday. Keep at least a day between two leg days, and count Wednesday football as one. Their usual week (they said "keep it this way", Dec 2026): Sat Lower A, Sun Upper A, Mon Lower B, Wed football, Thu Upper B; Tue and Fri no gym. Lower B sits on Monday so legs are fresh for Wednesday. The plan also has *Lower B · Football* (jumps, Nordics, Copenhagen planks), an option they can pick in Lower B's place; label the Monday block "Gym: Lower B" unless they say they're doing the football version. If four sessions don't fit, say so and propose three.
 - **One focused project block per evening**, about 90 minutes, two at most. Their focus has been about 2h a day lately, so a plan that asks for much more won't hold.
 - Leave at least one evening free, and don't fill every weekend hour.
 

@@ -246,7 +246,7 @@ function plan(args: string[]): number {
     if (!action || action === 'today') {
       const days = journal.planDays();
       const asked = values['day'];
-      const dayId = asked ? days.find((d) => d.name.toLowerCase().replace(/\s+/g, '') === asked.toLowerCase().replace(/\s+/g, '') || String(d.id) === asked)?.id : nextPlanDay(journal);
+      const dayId = asked ? days.find((d) => d.name.toLowerCase().replace(/\s+/g, '') === asked.toLowerCase().replace(/\s+/g, '') || String(d.id) === asked)?.id : nextPlanDay(journal, date);
       if (!dayId) throw new UsageError(`No plan day "${asked}". Days: ${days.map((d) => d.name).join(', ')}`);
       const view = todayView(journal, date, dayId);
       if (!view) throw new UsageError('No such plan day');

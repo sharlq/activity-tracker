@@ -251,6 +251,28 @@ test('one part failing leaves the rest saved, and says which', async () => {
   }
 });
 
+test('a sync with the network down does not count its days as synced: the next one reads them', async () => {
+  const dir = folder();
+  try {
+    writeFileSync(join(dir, 'google-health.json'), JSON.stringify(CLIENT));
+    const dbFile = join(dir, 'data.db');
+    new Journal(dbFile).close();
+    const at = (day: number) => new Date(2026, 10, day, 22, 0).getTime();
+    writeFileSync(join(dir, 'google-health-token.json'), JSON.stringify({ refreshToken: 'r', accessToken: 'a', expiresAt: Date.now() + 3600_000, connectedAt: 0 }));
+    const { f } = fakeFetch(() => ({ body: {} }));
+    const down: Fetch = async () => {
+      throw new TypeError('fetch failed');
+    };
+    await syncGoogleHealth(dbFile, dir, { fetch: f, now: at(20) });
+    const failed = await syncGoogleHealth(dbFile, dir, { fetch: down, now: at(25) });
+    assert.ok(failed.problems.length > 0);
+    assert.equal((await syncGoogleHealth(dbFile, dir, { fetch: f, now: at(26) })).from, '2026-11-19');
+    assert.equal((await syncGoogleHealth(dbFile, dir, { fetch: f, now: at(26) })).from, '2026-11-25');
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 const NIGHT = {
   dataPointName: 'users/1/dataTypes/sleep/dataPoints/9',
   sleep: {
@@ -369,6 +391,40 @@ test("the band's walks and football are logged as workouts and exercise slots, g
     const run = session('r', 'RUNNING', '21:00', '21:30');
     j.addEntry({ start: run.start, end: run.end, label: 'Evening run', category: 'exercise' });
     assert.equal(j.wearable.logSessionWorkouts([run], at('22:00')), 0);
+  } finally {
+    j.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('a walk during a gym session is logged, unless you logged the walk yourself', () => {
+  const dir = folder();
+  const j = new Journal(join(dir, 'data.db'));
+  try {
+    const at = (t: string) => new Date(`2026-12-09T${t}:00`).getTime();
+    const session = (id: string, type: string, from: string, to: string): WearableSession => ({
+      id, day: '2026-12-09', start: at(from), end: at(to), type, name: null, activeSeconds: null, kcal: 90, avgHr: 110, zoneMinutes: null, zones: null,
+    });
+    const now = at('23:30');
+    const log = (s: WearableSession) => j.wearable.logSessionWorkouts([s], now);
+    const workout = (name: string, kind: 'strength' | 'walk', from: string, minutes: number) =>
+      j.addWorkout({ day: '2026-12-09', start: at(from), name, kind, minutes, calories: null, note: null, source: 'manual', externalId: null });
+
+    // The gym app's workout and a gym slot both cover the walk at the end of the visit.
+    workout('Lower B', 'strength', '18:53', 136);
+    j.addEntry({ start: at('18:53'), end: at('21:08'), label: 'Gym training', category: 'exercise' });
+    const walk = session('w', 'WALKING', '20:47', '21:04');
+    assert.equal(log(walk), 1);
+    assert.equal(log(walk), 0);
+    assert.deepEqual(j.workouts('2026-12-09').filter((w) => w.source === 'band').map((w) => [w.name, w.kind, w.minutes]), [['Walking', 'walk', 17]]);
+    // Only walks: anything else in that time is the gym session itself.
+    assert.equal(log(session('o', 'OTHER', '19:00', '19:30')), 0);
+
+    // A walk you logged, as a workout or a slot, isn't logged again, at the gym or not.
+    workout('Cooldown', 'walk', '19:40', 10);
+    assert.equal(log(session('w2', 'WALKING', '19:40', '19:50')), 0);
+    j.addEntry({ start: at('17:00'), end: at('17:20'), label: 'Walk to the gym', category: 'exercise' });
+    assert.equal(log(session('w3', 'WALKING', '17:00', '17:20')), 0);
   } finally {
     j.close();
     rmSync(dir, { recursive: true, force: true });

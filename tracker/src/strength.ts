@@ -5,7 +5,8 @@
 // approximations of the widely published tables). Every logged lift that trains a group
 // is turned into that reference lift's equivalent: its estimated 1RM (Epley, like the
 // progression engine) on the full load (both dumbbells, both sides, bodyweight plus added
-// for pull-ups) times a factor. Cable stacks and plate-loaded machines aren't calibrated
+// for pull-ups) times a factor, or by matching levels on a variant's own scale.
+// Cable stacks and plate-loaded machines aren't calibrated
 // like a bar, and one arm on a cable moves more than half of two, so their factors are
 // conservative. A group's score is its best lift over the last 90 days (a group with none
 // there keeps its best from the 90 before, marked lapsed, so it fades out of view rather
@@ -17,19 +18,23 @@
 // deadlift counts toward glutes and hamstrings, each as its own reference lift. Pure: it reads sets and weigh-ins, nothing else.
 import { estimated1RM, skipsSet } from './progression.ts';
 
-export type GroupId = 'chest' | 'back' | 'shoulders' | 'biceps' | 'triceps' | 'quads' | 'glutes' | 'hamstrings';
+export type GroupId = 'chest' | 'back' | 'shoulders' | 'biceps' | 'triceps' | 'quads' | 'glutes' | 'hamstrings' | 'calves' | 'forearms' | 'abs' | 'tibialis';
 export type Standards = 'men' | 'women';
 
 export interface GroupInfo {
   id: GroupId;
   name: string;
-  region: 'upper' | 'lower';
+  region: 'upper' | 'lower' | 'core';
   /** What its scores are in: a 1RM on this lift. */
   reference: string;
   /** 1RM ÷ bodyweight at Beginner, Novice, Intermediate, Advanced, Elite. */
   men: readonly number[];
   women: readonly number[];
 }
+
+// Approximate per-foot benchmarks for both standards. See the exercise
+// review for how the weighted raise ranges map to this five-level scale.
+const TIBIALIS_RATIOS = [0.04, 0.08, 0.14, 0.25, 0.36] as const;
 
 export const GROUPS: readonly GroupInfo[] = [
   { id: 'chest', name: 'Chest', region: 'upper', reference: 'Barbell Bench Press', men: [0.5, 0.75, 1, 1.5, 2], women: [0.25, 0.5, 0.75, 1, 1.5] },
@@ -40,8 +45,15 @@ export const GROUPS: readonly GroupInfo[] = [
   { id: 'quads', name: 'Quads', region: 'lower', reference: 'Barbell Squat', men: [0.75, 1.25, 1.5, 2.25, 2.75], women: [0.5, 0.75, 1.25, 1.5, 2] },
   { id: 'glutes', name: 'Glutes', region: 'lower', reference: 'Barbell Hip Thrust', men: [0.75, 1.25, 1.75, 2.5, 3.25], women: [0.5, 1, 1.5, 2, 2.75] },
   { id: 'hamstrings', name: 'Hamstrings', region: 'lower', reference: 'Barbell Romanian Deadlift', men: [0.8, 1.2, 1.6, 2, 2.4], women: [0.4, 0.8, 1, 1.4, 2] },
+  // Strength Level community bodyweight ratios. See the exercise-specific
+  // tables and logging conventions in the exercise review.
+  { id: 'calves', name: 'Calves', region: 'lower', reference: 'Machine Standing Calf Raise', men: [0.5, 1, 1.75, 2.75, 3.75], women: [0.25, 0.75, 1.25, 2.25, 3] },
+  { id: 'tibialis', name: 'Tibialis', region: 'lower', reference: 'Seated Kettlebell Tibialis Raise', men: TIBIALIS_RATIOS, women: TIBIALIS_RATIOS },
+  { id: 'forearms', name: 'Forearms', region: 'upper', reference: 'Barbell Reverse Curl', men: [0.15, 0.3, 0.5, 0.75, 1], women: [0.1, 0.2, 0.35, 0.5, 0.65] },
+  { id: 'abs', name: 'Abs', region: 'core', reference: 'Machine Seated Crunch', men: [0.25, 0.5, 1, 1.5, 2], women: [0.2, 0.4, 0.65, 0.95, 1.35] },
 ];
 
+const groupById = new Map(GROUPS.map((g) => [g.id, g]));
 export const LEVELS = ['Beginner', 'Novice', 'Intermediate', 'Advanced', 'Elite'] as const;
 
 /**
@@ -57,11 +69,13 @@ interface LiftRule {
   load: Load;
   /** Its 1RM × this = the reference lift's 1RM. */
   factor: number;
+  /** Map variants by level instead of treating unlike machines or implements as equal loads. */
+  ratios?: Pick<GroupInfo, 'men' | 'women'>;
 }
 
 /**
  * The first match for each group wins, so a lift can count toward several groups (a deadlift
- * trains glutes and hamstrings); a lift that matches none (isolation work, forearms, jumps)
+ * trains glutes and hamstrings); a lift that matches none (e.g. jumps)
  * doesn't count.
  */
 const LIFTS: readonly LiftRule[] = [
@@ -116,6 +130,33 @@ const LIFTS: readonly LiftRule[] = [
   { match: /^(barbell |conventional |sumo )?deadlift$/, group: 'hamstrings', load: 'total', factor: 0.8 },
   { match: /^(trap|hex) bar deadlift$/, group: 'hamstrings', load: 'total', factor: 0.75 },
   { match: /^(machine )?(seated |lying )?leg curl( \(machine\))?$/, group: 'hamstrings', load: 'total', factor: 1.6 },
+  // Calves. Only the standing machine needs an approximate bilateral
+  // conversion for single-leg sets. The seated variant has its own table.
+  { match: /^(machine )?(standing )?calf raises?( \(machine\))?$/, group: 'calves', load: 'total', factor: 1 },
+  { match: /^(machine )?((standing )?single[- ]leg|single[- ]leg standing) calf raises?( \(machine\))?$/, group: 'calves', load: 'double', factor: 1 },
+  { match: /^(machine )?seated calf raises?( \(machine\))?$/, group: 'calves', load: 'total', factor: 1,
+    ratios: { men: [0.25, 0.75, 1.25, 1.75, 2.5], women: [0.25, 0.5, 1, 1.75, 2.25] } },
+  { match: /^(machine )?(seated single[- ]leg|single[- ]leg seated) calf raises?( \(machine\))?$/, group: 'calves', load: 'total', factor: 1,
+    ratios: { men: [0.25, 0.5, 0.75, 1.5, 2], women: [0.1, 0.25, 0.75, 1, 1.75] } },
+  // These dumbbell tables use the weight in one hand, exactly as logged.
+  { match: /^(dumbbell|db) (standing )?(single[- ]leg )?calf raises?$/, group: 'calves', load: 'total', factor: 1,
+    ratios: { men: [0.1, 0.25, 0.45, 0.75, 1.1], women: [0.1, 0.2, 0.35, 0.55, 0.8] } },
+  // The plan logs one foot at a time. Exclude wall raises and two-foot bars.
+  { match: /^(seated )?(single[- ]leg )?(kettlebell |kb |dumbbell |db )?(tibialis( anterior)?|tib) raises?$/, group: 'tibialis', load: 'total', factor: 1 },
+  // Forearms. Keep reverse curls separate from wrist flexion and extension.
+  { match: /^((barbell|ez[- ]?bar) reverse|reverse( barbell| ez[- ]?bar)?) curls?$/, group: 'forearms', load: 'total', factor: 1 },
+  { match: /^(barbell )?(seated )?wrist curls?$/, group: 'forearms', load: 'total', factor: 1,
+    ratios: { men: [0.1, 0.25, 0.55, 0.95, 1.45], women: [0.03, 0.15, 0.35, 0.7, 1.15] } },
+  { match: /^(barbell )?(seated )?reverse wrist curls?$/, group: 'forearms', load: 'total', factor: 1,
+    ratios: { men: [0.04, 0.25, 0.5, 1, 1.5], women: [0.02, 0.15, 0.35, 0.65, 1.05] } },
+  { match: /^(dumbbell|db) (seated )?wrist curls?$/, group: 'forearms', load: 'total', factor: 1,
+    ratios: { men: [0.1, 0.2, 0.35, 0.55, 0.75], women: [0.05, 0.1, 0.25, 0.4, 0.55] } },
+  { match: /^(dumbbell|db) (seated )?reverse wrist curls?$/, group: 'forearms', load: 'total', factor: 1,
+    ratios: { men: [0.05, 0.1, 0.2, 0.35, 0.55], women: [0.05, 0.1, 0.15, 0.3, 0.4] } },
+  // Only weighted crunches with a known implement. A timed plank isn't a rep.
+  { match: /^(machine (seated )?(ab |abdominal )?crunch(es)?( \(arm pad version\))?|(seated )?(ab |abdominal )?crunch(es)? (machine|\(machine\)))$/, group: 'abs', load: 'total', factor: 1 },
+  { match: /^(kneeling |standing )?cable (kneeling |standing )?(rope )?(ab )?crunch(es)?$/, group: 'abs', load: 'total', factor: 1,
+    ratios: { men: [0.25, 0.5, 0.75, 1.25, 1.75], women: [0.25, 0.5, 0.75, 1.25, 1.5] } },
 ];
 
 /** Sets with more reps than this say little about a 1RM. */
@@ -136,7 +177,8 @@ export type Confidence = 'high' | 'medium' | 'low';
  * lift scored one to one) is high; a big conversion (a leg curl as a Romanian deadlift, a leg
  * press as a squat, one arm on a cable) is low; the rest is medium.
  */
-export function confidenceOf(rule: Pick<LiftRule, 'factor' | 'load'>): Confidence {
+export function confidenceOf(rule: Pick<LiftRule, 'factor' | 'load' | 'ratios' | 'group'>): Confidence {
+  if (rule.ratios || rule.group === 'tibialis') return 'medium';
   if (rule.factor === 1 && rule.load === 'total') return 'high';
   if (rule.factor >= 1.4 || rule.factor <= 0.7) return 'low';
   return 'medium';
@@ -145,7 +187,7 @@ export function confidenceOf(rule: Pick<LiftRule, 'factor' | 'load'>): Confidenc
 const ruleCache = new Map<string, LiftRule[]>();
 /** Every group a lift counts toward, with how: one rule per group, in GROUPS order. */
 export function liftRules(name: string): LiftRule[] {
-  const key = name.trim().toLowerCase();
+  const key = name.trim().toLowerCase().replace(/\s+/g, ' ').replace(/[‐‑–]/g, '-');
   let rules = ruleCache.get(key);
   if (rules === undefined) {
     const matched = LIFTS.filter((r) => r.match.test(key));
@@ -192,26 +234,36 @@ export function shiftDay(day: string, by: number): string {
 
 /** Points for a 1RM ÷ bodyweight against a group's five standards. */
 export function scoreOf(ratio: number, standards: readonly number[]): number {
+  return Math.min(600, Math.round(scorePosition(ratio, standards)));
+}
+
+// Preserve fractional points when converting between lifts, so close sets
+// still rank correctly before the displayed score is rounded.
+function scorePosition(ratio: number, standards: readonly number[]): number {
   const t = standards;
   const first = t[0] as number;
-  if (ratio < first) return Math.max(0, Math.round((100 * ratio) / first));
+  if (ratio < first) return Math.max(0, (100 * ratio) / first);
   for (let i = 0; i < t.length - 1; i++) {
     const lo = t[i] as number;
     const hi = t[i + 1] as number;
-    if (ratio < hi) return Math.round(100 * (i + 1) + (100 * (ratio - lo)) / (hi - lo));
+    if (ratio < hi) return 100 * (i + 1) + (100 * (ratio - lo)) / (hi - lo);
   }
   const last = t.at(-1) as number;
   const prev = t.at(-2) as number;
-  return Math.min(600, Math.round(500 + (100 * (ratio - last)) / (last - prev)));
+  return 500 + (100 * (ratio - last)) / (last - prev);
 }
 
 /** The 1RM ÷ bodyweight that scores `score`: scoreOf turned round. */
 export function ratioFor(score: number, standards: readonly number[]): number {
+  return ratioAt(Math.min(600, score), standards);
+}
+
+function ratioAt(score: number, standards: readonly number[]): number {
   const t = standards;
   if (score <= 100) return ((t[0] as number) * Math.max(0, score)) / 100;
   if (score >= 500) {
     const last = t.at(-1) as number;
-    return last + ((last - (t.at(-2) as number)) * (Math.min(600, score) - 500)) / 100;
+    return last + ((last - (t.at(-2) as number)) * (score - 500)) / 100;
   }
   const i = Math.floor(score / 100) - 1;
   const lo = t[i] as number;
@@ -242,7 +294,7 @@ export interface LiftBest {
 export interface GroupScore {
   id: GroupId;
   name: string;
-  region: 'upper' | 'lower';
+  region: GroupInfo['region'];
   reference: string;
   /** Null when nothing in the window trains it. */
   score: number | null;
@@ -318,7 +370,9 @@ export function strengthScores(sets: readonly StrengthSet[], weighIns: readonly 
         const load = loadOf(rule, s.weight, bw);
         if (load === null || load <= 0) continue;
         const e1rm = estimated1RM(load, [s.reps]);
-        const equivalent = e1rm * rule.factor;
+        const equivalent = rule.ratios
+          ? bw * ratioAt(scorePosition((e1rm * rule.factor) / bw, rule.ratios[standards]), groupById.get(rule.group)![standards])
+          : e1rm * rule.factor;
         const key = `${rule.group}|${s.exercise.trim().toLowerCase()}`;
         const into = recent ? best : older;
         const had = into.get(key);
@@ -352,8 +406,8 @@ export function strengthScores(sets: readonly StrengthSet[], weighIns: readonly 
     const nextIndex = reached; // LEVELS[reached] is the one above the score
     // What the best lift needs, at the same reps, to score `target`.
     const weightFor = (target: number) => {
-      const needLoad = (ratioFor(target, standardsOf) * bw) / top.rule.factor / (1 + top.reps / 30);
-      const step = 2.5;
+      const needLoad = (ratioFor(target, top.rule.ratios?.[standards] ?? standardsOf) * bw) / top.rule.factor / (1 + top.reps / 30);
+      const step = g.id === 'tibialis' ? 2 : g.id === 'forearms' ? 0.5 : 2.5;
       return r1(Math.ceil(loggedOf(top.rule, needLoad, bw) / step) * step);
     };
     const next = nextIndex < LEVELS.length ? { level: LEVELS[nextIndex] as string, score: (nextIndex + 1) * 100, weight: weightFor((nextIndex + 1) * 100), reps: top.reps } : null;
@@ -362,6 +416,8 @@ export function strengthScores(sets: readonly StrengthSet[], weighIns: readonly 
     const clean = ({ rule: _rule, ...b }: LiftBest & { rule: LiftRule }): LiftBest => ({ ...b, equivalent: r1(b.equivalent) });
     return { id: g.id, name: g.name, region: g.region, reference: g.reference, score, level: levelOf(score), ratio: Math.round((top.equivalent / bw) * 100) / 100, best: clean(top), lifts: lifts.map(clean), next, milestone, lapsed, lastDay, keptUntil, confidence: confidenceOf(top.rule) };
   });
+  // Keep the original eight groups in the historical composite scores.
+  // All measured groups participate in relative balance and individual trends.
   const byId = new Map(groups.map((g) => [g.id, g.score]));
   const arms = mean([byId.get('biceps') ?? null, byId.get('triceps') ?? null]);
   const upper = mean([byId.get('chest') ?? null, byId.get('back') ?? null, byId.get('shoulders') ?? null, arms]);

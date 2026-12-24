@@ -1,15 +1,14 @@
-// Draws رقيب's icon (the Raqib mark: a cream crescent cradling a dawn dot, on teal) as
-// icon.png and a multi-size icon.ico. Run with node; no dependencies.
-// Geometry matches icon.svg and the design system's logo files, on a 256 grid.
+// Generate the Raqib 2 desktop and notification icons.
 import { writeFileSync } from 'node:fs';
 import { deflateSync } from 'node:zlib';
 
-const TEAL = [15, 118, 110], CREAM = [246, 241, 228], DAWN = [224, 164, 67];
+const CREAM = [246, 241, 228], DAWN = [255, 201, 88];
+const stem = 'icon';
 // Two drawings: `large` for 48px and up, `small` (heavier crescent, bigger dot) for 16–32px.
 const DESIGNS = {
-  large: { plate: { inset: 8, r: 56 }, scale: 0.8, shift: -13.36, outer: [128, 128, 92], inner: [96.26, 115.82, 84], dot: [132.76, 129.83, 19] },
-  small32: { plate: { inset: 0, r: 56 }, scale: 0.84, shift: -7.92, outer: [128, 128, 100], inner: [86.93, 112.23, 82], dot: [119.78, 124.85, 24] },
-  small16: { plate: { inset: 0, r: 48 }, scale: 0.9, shift: -7.92, outer: [128, 128, 100], inner: [86.93, 112.23, 82], dot: [119.78, 124.85, 24] },
+  large: { plate: { inset: 8, r: 56 }, scale: 0.8, shift: -13.36, outer: [128, 128, 92], inner: [96.26, 115.82, 84] },
+  small32: { plate: { inset: 0, r: 56 }, scale: 0.84, shift: -7.92, outer: [128, 128, 100], inner: [86.93, 112.23, 82] },
+  small16: { plate: { inset: 0, r: 48 }, scale: 0.9, shift: -7.92, outer: [128, 128, 100], inner: [86.93, 112.23, 82] },
 };
 
 const clamp = (v) => Math.max(0, Math.min(1, v));
@@ -32,8 +31,10 @@ function draw(size, d) {
       const markUnit = unit / d.scale;
       const crescent = Math.max(circle(mx, my, d.outer), -circle(mx, my, d.inner));
       const cresA = clamp(0.5 - crescent / markUnit);
-      const dotA = clamp(0.5 - circle(mx, my, d.dot) / markUnit);
-      let rgb = TEAL;
+      const light = Math.min(circle(mx, my, [116, 144, 22]), circle(mx, my, [88, 92, 13]));
+      const dotA = clamp(0.5 - light / markUnit);
+      const t = (x + y) / 512;
+      let rgb = [75 - 51 * t, 80 - 48 * t, 190 - 116 * t];
       rgb = rgb.map((c, k) => c * (1 - cresA) + CREAM[k] * cresA);
       rgb = rgb.map((c, k) => c * (1 - dotA) + DAWN[k] * dotA);
       const at = (j * size + i) * 4;
@@ -75,7 +76,7 @@ function bmp(size, px) {
 const dir = new URL('./', import.meta.url);
 // Notifications show the icon small, so icon.png uses the heavier small drawing at full resolution.
 const notification = png(256, draw(256, DESIGNS.small32));
-writeFileSync(new URL('icon.png', dir), notification);
+writeFileSync(new URL(stem + '.png', dir), notification);
 
 // The .ico: bitmap frames for the taskbar and Start menu (16, 24, 32, 48), a PNG frame for 256.
 const frames = [[16, DESIGNS.small16], [24, DESIGNS.small32], [32, DESIGNS.small32], [48, DESIGNS.large], [256, DESIGNS.large]].map(([size, d]) => ({ size, data: size === 256 ? png(size, draw(size, d)) : bmp(size, draw(size, d)) }));
@@ -89,5 +90,5 @@ frames.forEach(({ size, data }, n) => {
   header.writeUInt32LE(data.length, e + 8); header.writeUInt32LE(offset, e + 12);
   offset += data.length;
 });
-writeFileSync(new URL('icon.ico', dir), Buffer.concat([header, ...frames.map((f) => f.data)]));
-console.log(`icon.png ${notification.length} bytes, icon.ico ${offset} bytes (${frames.map((f) => f.size).join(', ')})`);
+writeFileSync(new URL(stem + '.ico', dir), Buffer.concat([header, ...frames.map((f) => f.data)]));
+console.log(`${stem}.png ${notification.length} bytes, ${stem}.ico ${offset} bytes (${frames.map((f) => f.size).join(', ')})`);

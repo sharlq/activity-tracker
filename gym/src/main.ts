@@ -4,6 +4,7 @@
 // in plans.ts). The plans and the engine's suggestions come from Convex; the rest timer
 // runs here (timer.ts).
 import { ConvexClient } from 'convex/browser';
+import { PHONE_IDS_FROM } from '../../tracker/src/setFixes.ts';
 import type { FunctionReturnType } from 'convex/server';
 import { api } from '../convex/_generated/api';
 import './style.css';
@@ -17,6 +18,8 @@ import { canFloat, floating, toggleFloat } from './float.ts';
 import { afterSupersetSet as afterSet, groupOf, nextUp as firstUp, tagOf } from './supersetFlow.ts';
 import { addRest, canKeepAwake, keepingAwake, mmss, onRest, remaining, restNow, setKeepAwake, startRest, stopRest, unlockSound } from './timer.ts';
 import { attempt, h, message, n1, store, thousands, toast } from './ui.ts';
+import { forDay, requestId, SetQueue, type PendingSet } from './setQueue.ts';
+import { combineToday, type Recommendations, type LiveWorkout } from './today.ts';
 
 type TodayResult = FunctionReturnType<typeof api.training.today>;
 type Today = Extract<TodayResult, { kind: 'day' }>;
@@ -54,11 +57,14 @@ let dayNum: number | undefined;
 let open: number | null = null;
 /** What you changed in the steppers; reps go back to the next set's aim once a set is logged. */
 const inputs = new Map<number, { weight?: number; reps?: number }>();
-/** Sets sent but not yet confirmed (shown greyed until Convex has them). */
-const pending: { id: number; exercise: number; weight: number; reps: number; at: number }[] = [];
-let pendingId = 0;
+const queue = new SetQueue(url ?? '', () => localStorage);
+const snapshot = 'gym.' + url + '.lastPlan';
+let cached = false;
+function pending() {
+  return today?.kind === 'day' ? forDay(queue.rows, today.date, today.day.id) : [];
+}
 let unsubscribe: (() => void) | null = null;
-let online = true;
+let online = client?.connectionState().isWebSocketConnected ?? false;
 let plans: PlanList | undefined;
 let strength: StrengthResult | undefined;
 let orders: OrderList | undefined;
@@ -113,6 +119,8 @@ function watch<T>(subscribe: (cb: (v: T) => void, err: (e: Error) => void) => ()
     const text = message(e);
     if (/wrong key/.test(text)) {
       key = null;
+      today = undefined;
+      store.set(snapshot, null);
       store.set('gym.key', null);
       render();
     }
@@ -126,9 +134,35 @@ function start(): void {
   const r = route();
   if (r.name === 'today') {
     today = undefined;
+    cached = false;
+    try {
+      const last = JSON.parse(store.get(snapshot) ?? 'null') as Today | null;
+      if (last?.kind === 'day' && last.date === date && (dayNum === undefined || dayNum === last.day.id)) {
+        today = last;
+        cached = true;
+      }
+    } catch { store.set(snapshot, null); }
     const k = key;
-    watch<TodayResult>((cb, err) => client.onUpdate(api.training.today, { key: k, date, ...(dayNum !== undefined ? { dayNum } : {}) }, cb, err), (v) => {
+    const selected = dayNum;
+    watch<TodayResult>((cb, err) => {
+      let history: Recommendations | undefined;
+      let live: LiveWorkout | undefined;
+      const update = () => {
+        if (history && live !== undefined) cb(combineToday(history, live, selected));
+      };
+      const stopHistory = client.onUpdate(api.training.recommendations, { key: k, date }, value => {
+        history = value;
+        update();
+      }, err);
+      const stopLive = client.onUpdate(api.training.activeWorkout, { key: k, date }, value => {
+        live = value;
+        update();
+      }, err);
+      return () => { stopHistory(); stopLive(); };
+    }, (v) => {
       today = v;
+      cached = false;
+      store.set(snapshot, v.kind === 'day' ? JSON.stringify(v) : null);
       render();
     });
   } else if (r.name === 'plans' || r.name === 'plan' || r.name === 'planSummary') {
@@ -170,7 +204,15 @@ function render(): void {
   if (!client) return void app.replaceChildren(setupNeeded());
   if (!key) return void app.replaceChildren(signIn());
   const r = route();
-  if (r.name === 'today') app.replaceChildren(...todayScreen());
+  if (r.name === 'today') {
+    const screen = todayScreen();
+    const status = syncStatus();
+    if (status) {
+      if (screen[0]?.tagName === 'HEADER') screen[0].append(status);
+      else screen.unshift(h('div', { class: 'pad' }, status));
+    }
+    app.replaceChildren(...screen);
+  }
   else if (app.childElementCount === 0) app.replaceChildren(h('p', { class: 'muted pad' }, 'Loading…'));
 }
 
@@ -189,6 +231,7 @@ function signIn(): HTMLElement {
       await client!.query(api.training.ping, { key: k });
       key = k;
       store.set('gym.key', k);
+      sendWaiting();
       start();
     } catch (e) {
       toast(message(e), true);
@@ -209,7 +252,7 @@ function signIn(): HTMLElement {
 // ------------------------------------------------------------------ today
 
 function done(e: Exercise): number {
-  return e.logged.length + pending.filter((p) => p.exercise === e.num).length;
+  return e.logged.length + pending().filter((p) => p.exerciseNum === e.num).length;
 }
 
 // Supersets go in rounds (supersetFlow.ts); these count pending sets as done.
@@ -236,7 +279,7 @@ const aimAt = (e: Exercise, i: number) => {
 
 function defaults(e: Exercise): { weight: number; reps: number } {
   const set = inputs.get(e.num);
-  const mine = pending.filter((p) => p.exercise === e.num).at(-1);
+  const mine = pending().filter((p) => p.exerciseNum === e.num).at(-1);
   const last = e.logged.at(-1);
   const weight = set?.weight ?? mine?.weight ?? (last ? (last.weight ?? 0) : e.suggested);
   // At the suggested weight the next set's aim; at another, what you did last set.
@@ -302,12 +345,65 @@ let editing: { exercise: number; workoutNum: number; setId: number; no: number; 
 /** The "finish with sets left?" sheet is up. */
 let confirming = false;
 
-async function logSet(e: Exercise, all: Exercise[]): Promise<void> {
+// The number also identifies a PC workout while an older server is still deployed.
+function onPc(): boolean {
+  const w = today?.kind === 'day' ? today.workout : null;
+  return !!w && (w.origin === 'pc' || w.num < PHONE_IDS_FROM);
+}
+
+function syncStatus(): HTMLElement | null {
+  const n = queue.rows.length;
+  const failed = queue.rows.filter((p) => queue.failed.has(p.requestId));
+  const last = queue.lastSaved ? 'Last set synced ' + new Date(queue.lastSaved).toLocaleString(undefined, { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' }) : '';
+  if (!n && !last && online && !cached && !queue.storageError) return null;
+  const state = !online ? 'Offline' : cached ? 'Checking saved plan' : '';
+  const count = n ? `${n} set${n === 1 ? '' : 's'} on this phone awaiting sync` : '';
+  return h('div', { class: n || !online || queue.storageError ? 'note sync-status' : 'muted small' },
+    h('div', { role: 'status' }, [state, count, last].filter(Boolean).join(' · ')),
+    queue.storageError ? h('p', null, 'Some phone storage could not be read. Keep this page open and check storage access.') : null,
+    failed.map((p) => h('div', { class: 'sync-failure' },
+      h('strong', null, `${shortDay(p.date)} · ${p.name} · ${n1(p.weight)} kg × ${p.reps}`),
+      h('div', null, queue.failed.get(p.requestId)),
+      h('button', { class: 'btn small', disabled: !online, onclick: () => { void sendSet(p); render(); } }, 'Retry'),
+      h('button', { class: 'btn small ghost', onclick: () => {
+        if (!confirm('Stop retrying this set? This removes only the phone copy. Check your workout before logging it again.')) return;
+        try { queue.remove(p.requestId); render(); } catch { toast('Could not remove this phone copy', true); }
+      } }, 'Discard phone copy'))));
+}
+
+async function sendSet(row: PendingSet, undo?: { exercise: Exercise; number: number }) {
+  if (!key || !client) return;
+  const k = key;
+  const result = await queue.send(row, ({ name: _name, ...args }) => client.mutation(api.training.logSet, { key: k, ...args }), (err) => {
+    const detail = message(err);
+    if (detail.includes(k) || detail.length > 160) return 'Sync failed. Check the connection and server version, then retry.';
+    return detail;
+  });
+  if (route().name !== 'today' || key !== k) return;
+  render();
+  if (result && undo && today?.kind === 'day' && today.date === row.date && today.day.id === row.dayNum) {
+    const e = undo.exercise;
+    toast(`Set ${undo.number} logged · ${wLabel(row.weight, e)} × ${row.reps}`, false, { label: 'Undo', run: () => void undoLog(e, result) });
+  }
+}
+
+function sendWaiting() {
+  // Submit in tap order. Convex sends these in order on reconnect, before endRest.
+  for (const row of queue.rows) if (!queue.failed.has(row.requestId)) void sendSet(row);
+}
+
+function logSet(e: Exercise, all: Exercise[]): void {
+  if (onPc()) return toast('Continue this workout on the PC.', true);
+  if (today?.kind !== 'day') return;
   unlockSound();
   const { weight, reps } = defaults(e);
-  const id = ++pendingId;
-  const at = Date.now();
-  pending.push({ id, exercise: e.num, weight, reps, at });
+  const row = {
+    requestId: requestId(), date: today.date, dayNum: today.day.id, exerciseNum: e.num,
+    ...(today.workout ? { expectedWorkout: today.workout.num } : {}),
+    name: e.name, weight, reps, at: Date.now(),
+  };
+  try { queue.add(row); }
+  catch { return toast('Set not logged. Allow phone storage or free space and try again.', true); }
   // The weight carries on (it's the last set's now); reps start again from the next set's aim.
   inputs.delete(e.num);
   const n = done(e);
@@ -327,21 +423,7 @@ async function logSet(e: Exercise, all: Exercise[]): Promise<void> {
     else stopRest();
   }
   render();
-  const settle = () => {
-    const i = pending.findIndex((p) => p.id === id);
-    if (i >= 0) pending.splice(i, 1);
-    render();
-  };
-  // Convex resolves a mutation once the subscribed queries show it, so the greyed set
-  // gives way to the real one without a gap. Offline, it waits and sends on reconnect.
-  try {
-    const res = await client!.mutation(api.training.logSet, { key: key!, date, exerciseNum: e.num, weight, reps, at });
-    settle();
-    toast(`Set ${n} logged · ${wLabel(weight, e)} × ${reps}`, false, { label: 'Undo', run: () => void undoLog(e, res) });
-  } catch (err) {
-    settle();
-    toast(message(err), true);
-  }
+  void sendSet(row, { exercise: e, number: n });
 }
 
 /** Undo of a set just logged: it goes, and so does the rest it started. */
@@ -488,7 +570,7 @@ function endRest(): void {
 
 /** When the last set was logged: a pending one counts from its tap. */
 function lastLoggedAt(all: Exercise[]): number | null {
-  const times = [...all.flatMap((x) => x.logged.map((s) => s.at)), ...pending.map((p) => p.at)].filter((t): t is number => t !== null);
+  const times = [...all.flatMap((x) => x.logged.map((s) => s.at)), ...pending().map((p) => p.at)].filter((t): t is number => t !== null);
   return times.length ? Math.max(...times) : null;
 }
 
@@ -523,6 +605,7 @@ function dotted(...parts: (HTMLElement | string | null)[]): HTMLElement | null {
 }
 
 function exerciseCard(e: Exercise, all: Exercise[], workoutNum: number | null): HTMLElement {
+  const readOnly = onPc();
   const count = done(e);
   const complete = count >= e.sets;
   const isOpen = open === e.num;
@@ -551,11 +634,11 @@ function exerciseCard(e: Exercise, all: Exercise[], workoutNum: number | null): 
         'li',
         null,
         h(
-          'button',
+          readOnly ? 'div' : 'button',
           {
             class: `set logged${isEditing ? ' editing' : ''}`,
-            'aria-label': `Edit set ${i + 1}: ${wLabel(w, e)} × ${s.reps ?? '—'}`,
-            onclick: () => {
+            'aria-label': readOnly ? null : `Edit set ${i + 1}: ${wLabel(w, e)} × ${s.reps ?? '—'}`,
+            onclick: readOnly ? undefined : () => {
               if (workoutNum === null) return;
               editing = { exercise: e.num, workoutNum, setId: s.id, no: i + 1, weight: w ?? 0, reps: s.reps ?? 0, rpe: s.rpe };
               render();
@@ -563,17 +646,17 @@ function exerciseCard(e: Exercise, all: Exercise[], workoutNum: number | null): 
           },
           h('span', { class: 'set-no' }, `Set ${i + 1}`),
           h('span', { class: 'set-what' }, `${wLabel(w, e)} × ${s.reps ?? '—'}`, dotted(compared(s.reps, atAim(w) ? aimAt(e, i) : undefined), gap !== undefined ? `rested ${mmss(gap)}` : null, effortOf(s.rpe)?.label ?? null)),
-          icon(PENCIL),
+          readOnly ? null : icon(PENCIL),
         ),
       );
     }),
-    ...pending
-      .filter((p) => p.exercise === e.num)
-      .map((p, i) => h('li', { class: 'set saving' }, h('span', { class: 'set-no' }, `Set ${e.logged.length + i + 1}`), h('span', { class: 'set-what' }, `${wLabel(p.weight, e)} × ${p.reps}`), h('span', { class: 'muted small' }, online ? 'saving…' : 'waiting for signal'))),
+    ...pending()
+      .filter((p) => p.exerciseNum === e.num)
+      .map((p, i) => h('li', { class: 'set saving' }, h('span', { class: 'set-no' }, `Set ${e.logged.length + i + 1}`), h('span', { class: 'set-what' }, `${wLabel(p.weight, e)} × ${p.reps}`), h('span', { class: 'muted small' }, queue.failed.has(p.requestId) ? 'retry above' : online ? 'saving…' : 'waiting for signal'))),
   ];
   // Sets still to do: weight × today's aim, and last time's reps beside it.
   const lastTime = (k: number) => (e.beat && atAim(weight) && e.beat[k] !== undefined ? `last time ${e.beat[k]}` : null);
-  if (!complete && !editing) {
+  if (!readOnly && !complete && !editing) {
     rows.push(
       h(
         'li',
@@ -589,7 +672,7 @@ function exerciseCard(e: Exercise, all: Exercise[], workoutNum: number | null): 
       ),
     );
   }
-  for (let k = complete ? e.sets : count + 1; k < e.sets; k++) {
+  for (let k = readOnly ? count : complete ? e.sets : count + 1; k < e.sets; k++) {
     rows.push(
       h(
         'li',
@@ -625,7 +708,7 @@ function exerciseCard(e: Exercise, all: Exercise[], workoutNum: number | null): 
       ...e.flags.map((f) => h('p', { class: 'note' }, f.message)),
       e.note ? h('p', { class: 'muted small', dir: 'auto' }, e.note) : null,
       h('ol', { class: 'sets' }, rows),
-      askEffort
+      !readOnly && askEffort
         ? h(
             'div',
             { class: 'effort-ask' },
@@ -691,10 +774,14 @@ function dock(t: Today, e: Exercise): HTMLElement {
 
 async function finish(t: Today): Promise<void> {
   if (!t.workout) return;
-  if (pending.length) return toast('Wait for the last set to save', true);
+  if (pending().length) return toast('Wait for the last set to save', true);
   try {
     await client!.mutation(api.training.finish, { key: key!, workoutNum: t.workout.num, end: Date.now() });
     stopRest();
+    // Saving the workout has succeeded. If caching fails the recap query can still compute it.
+    await client!.mutation(api.training.prepareReports, {
+      key: key!, workoutNum: t.workout.num, standards: standardsChoice(), bodyweight: bodyweightChoice(),
+    }).catch(() => undefined);
     location.hash = `#/summary/${t.workout.num}`;
   } catch (err) {
     toast(message(err), true);
@@ -750,7 +837,7 @@ function finishSheet(t: Today): HTMLElement {
 }
 
 function todayScreen(): HTMLElement[] {
-  if (today === undefined) return [h('p', { class: 'muted pad' }, 'Loading today’s plan…')];
+  if (today === undefined) return [h('p', { class: 'muted pad' }, online ? 'Loading today’s plan…' : 'Connect to load today’s plan.')];
   if (today.kind === 'no plan') {
     return [h('main', { class: 'pad center stack' }, h('h1', null, 'No plan yet'), h('p', { class: 'muted' }, 'Make one here, or push the plan from the PC (npm run push-from-pc).'), h('a', { class: 'btn primary big', href: '#/plans' }, 'Make a plan'))];
   }
@@ -761,6 +848,11 @@ function todayScreen(): HTMLElement[] {
   if (open === null || !t.exercises.some((e) => e.num === open)) open = (nextUp(t.exercises) ?? t.exercises[0])?.num ?? null;
   // A set being fixed that's gone (removed on the PC, say) closes the editor.
   if (editing && !t.exercises.some((e) => e.logged.some((s) => s.id === editing!.setId))) editing = null;
+  const readOnly = onPc();
+  if (readOnly) {
+    editing = null;
+    confirming = false;
+  }
   const current = t.exercises.find((e) => e.num === open);
   const total = t.exercises.reduce((n, e) => n + e.sets, 0);
   const logged = t.exercises.reduce((n, e) => n + Math.min(done(e), e.sets), 0);
@@ -796,7 +888,7 @@ function todayScreen(): HTMLElement[] {
         ...t.days.map((d) =>
           h(
             'button',
-            { class: `chip${d.id === t.day.id ? ' on' : ''}`, role: 'tab', 'aria-selected': String(d.id === t.day.id), onclick: switchDay(d.id) },
+            { class: `chip${d.id === t.day.id ? ' on' : ''}`, role: 'tab', 'aria-selected': String(d.id === t.day.id), disabled: !online, onclick: switchDay(d.id) },
             d.name,
             d.id === t.next && d.id !== t.started ? h('span', { class: 'chip-dot' }, h('span', { 'aria-hidden': 'true' }, '•'), h('span', { class: 'sr-only' }, ' (next in the rotation)')) : null,
           ),
@@ -804,14 +896,15 @@ function todayScreen(): HTMLElement[] {
       ),
       h('div', { class: 'progress', role: 'progressbar', 'aria-valuemin': 0, 'aria-valuemax': total, 'aria-valuenow': logged }, h('span', { style: `width:${total ? (logged / total) * 100 : 0}%` })),
       h('div', { class: 'top-row small' }, h('span', { class: 'muted' }, `${logged} of ${total} sets`), awake),
-      t.started !== null && t.started !== t.day.id ? h('p', { class: 'note' }, 'You already started another plan day today. Sets here go into a separate workout.') : null,
+      readOnly ? h('p', { class: 'note', role: 'status' }, 'This workout started on the PC. Continue it there, or select another plan day to log a separate workout.') :
+        t.started !== null && t.started !== t.day.id ? h('p', { class: 'note' }, 'You already started another plan day today. Sets here go into a separate workout.') : null,
       t.day.note ? h('p', { class: 'muted small', dir: 'auto' }, t.day.note) : null,
     ),
     h('main', { class: 'list' }, ...exerciseList(t.exercises, workout?.num ?? null)),
     h(
       'footer',
       { class: 'finish' },
-      workout
+      readOnly && workout ? h('a', { class: 'btn big', href: `#/summary/${workout.num}` }, 'See summary') : workout
         ? h(
             'button',
             { class: 'btn big', onclick: () => (!workout.end && unfinished(t).length ? ((confirming = true), render()) : void finish(t)) },
@@ -819,7 +912,7 @@ function todayScreen(): HTMLElement[] {
           )
         : h('p', { class: 'muted small center' }, 'The workout starts with your first set.'),
     ),
-    ...(current ? [dock(t, current)] : []),
+    ...(current && !readOnly ? [dock(t, current)] : []),
     ...(confirming && workout ? [finishSheet(t)] : []),
   ];
 }
@@ -1000,12 +1093,22 @@ document.addEventListener('visibilitychange', () => {
     if (route().name === 'today') start();
   }
 });
+window.addEventListener('storage', (ev) => {
+  if (ev.key?.startsWith(queue.prefix) || ev.key === queue.savedKey) {
+    queue.reload();
+    if (route().name === 'today') render();
+  }
+});
 client?.subscribeToConnectionState((s) => {
   const now = s.isWebSocketConnected;
   if (now !== online) {
     online = now;
-    document.body.classList.toggle('offline', !online);
+    if (online) sendWaiting();
     if (route().name === 'today') render();
   }
 });
+if (import.meta.env.PROD && url && 'serviceWorker' in navigator) {
+  void navigator.serviceWorker.register('/gym-worker.js').catch(() => toast('Offline reopening unavailable in this browser.', true));
+}
 start();
+sendWaiting();

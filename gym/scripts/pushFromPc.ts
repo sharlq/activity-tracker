@@ -1,7 +1,5 @@
 // Copies رقيب's training plan and workout history from the PC's database up to Convex, by
-// hand. رقيب does the same by itself when it starts and when its window opens (see
-// tracker/src/gymSync.ts, which this uses); this is for the first push and for
-// --replace-plan.
+// hand. Use --full to replay all PC workouts, --replace-plan to overwrite phone plans.
 //
 //   SYNC_KEY=... npm run push-from-pc            (uses VITE_CONVEX_URL from .env.local)
 //   SYNC_KEY=... npm run push-from-pc -- --replace-plan   (overwrite the phone's plans with the PC's)
@@ -31,6 +29,6 @@ if (!url || !key) {
   process.exit(1);
 }
 const home = process.env['ACTIVITY_TRACKER_HOME'] ?? join(homedir(), '.activity-tracker');
-const r = await pushToGym(join(home, 'data.db'), { url: url.replace(/\/+$/, ''), syncKey: key }, { replacePlan: process.argv.includes('--replace-plan') });
+const r = await pushToGym(join(home, 'data.db'), { url: url.replace(/\/+$/, ''), syncKey: key }, { replacePlan: process.argv.includes('--replace-plan'), full: process.argv.includes('--full') });
 console.log(r.planPushed ? 'Plan: sent, as "Main plan"' : 'Plan: left as it is (the phone has plans; --replace-plan overwrites them)');
-console.log(`Workouts: ${r.workouts} on the PC, ${r.added} added, ${r.updated} changed`);
+console.log(`Workouts: ${r.workouts} sent, ${r.added} added, ${r.updated} changed`);

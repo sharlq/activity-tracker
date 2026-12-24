@@ -6,6 +6,7 @@
   "description": "رقيب at the gym: today's plan, a set at a time, a rest timer, and the summary. Convex + Vite, hosted on Vercel.",
   "scripts": {
     "dev": "vite",
+    "test": "node --test tests/*.test.mjs",
     "build": "tsc --noEmit && vite build",
     "typecheck": "tsc --noEmit && tsc --noEmit -p convex",
     "convex": "convex dev",

@@ -57,6 +57,25 @@ describe('project routes in the window', () => {
     assert.equal((await call('/projects', 'GET', undefined, false)).status, 401);
   });
 
+  it('schedules one trial per week, rejects future and unplanned answers, and allows corrections', async () => {
+    const trial = { week: '2026-11-09', title: 'Read first', metric: 'focusMs', dates: [TODAY, '2026-11-11'] };
+    const created = await call<{ id: number }>('/experiments', 'POST', trial);
+    assert.equal(created.status, 201);
+    assert.equal((await call('/experiments', 'POST', trial)).status, 409);
+    assert.equal((await call('/experiments', 'POST', { ...trial, metric: 'unknown' })).status, 400);
+    assert.equal((await call('/experiments', 'POST', { ...trial, dates: ['2026-11-09'] })).status, 400);
+    const path = '/experiments/' + created.json.id;
+    const answer = (date: string, answer: string | null) => call(path, 'PATCH', { date, answer });
+    assert.equal((await answer('2026-11-11', 'tried')).status, 400);
+    assert.equal((await answer('2026-11-09', 'tried')).status, 409);
+    for (const value of ['tried', 'skipped', null]) {
+      assert.equal((await answer(TODAY, value)).status, 200);
+      assert.equal(journal.experiment(trial.week)?.dates[TODAY], value);
+    }
+    assert.equal((await call(path, 'DELETE')).status, 204);
+    assert.equal(journal.experiment(trial.week), null);
+  });
+
   it('creates a project, adds sub-tasks, and records the day', async () => {
     const made = await call('/projects', 'POST', { name: 'Anatomy exam', due: '2026-11-28', color: '#2f6bd8' });
     assert.equal(made.status, 201);
@@ -73,6 +92,11 @@ describe('project routes in the window', () => {
     const noted = await call(`/projects/${id}/days/${TODAY}`, 'PUT', { note: 'Chapters 1 and 2' });
     assert.equal(noted.json.today?.note, 'Chapters 1 and 2');
     assert.equal(noted.json.lastWorked, TODAY);
+    for (const skipped of [true, false]) {
+      const toggled = await call(`/projects/${id}/days/${TODAY}`, 'PUT', { skipped });
+      assert.equal(toggled.json.today?.skipped, skipped);
+      assert.equal(toggled.json.today?.note, 'Chapters 1 and 2');
+    }
 
     const list = await call<{ today: string; projects: ProjectOverview[] }>('/projects');
     assert.equal(list.json.today, TODAY);
@@ -80,6 +104,68 @@ describe('project routes in the window', () => {
 
     const history = await call<{ day: string; progress: { amount: number }[]; note: string | null }[]>(`/projects/${id}/history`);
     assert.deepEqual(history.json.map((d) => [d.day, d.progress.length, d.note]), [[TODAY, 2, 'Chapters 1 and 2']]);
+  });
+
+  it('previews selected days, protects progress and detects intervening edits before replacing targets', async () => {
+    const { json: p } = await call('/projects', 'POST', { name: 'Book' });
+    const { json: view } = await call(`/projects/${p.id}/subtasks`, 'POST', { title: 'Read', total: 74, unit: 'pages' });
+    const id = view.subtasks[0]!.id;
+    const path = `/subtasks/${id}/pace`;
+    journal.setProgress(id, TODAY, 4);
+    journal.setTarget(id, '2026-11-09', 7);
+    journal.setTarget(id, '2026-11-11', 9);
+    journal.setTarget(id, '2026-11-20', 10);
+    const choice = { through: '2026-11-14', days: ['2026-11-14', TODAY, '2026-11-12', '2026-11-13'] };
+    const preview = () => call<{ version: string; targets: { amount: number }[] }>(path, 'POST', choice);
+    const apply = (version: string) => call(path, 'PUT', { ...choice, version });
+    const first = (await preview()).json;
+    assert.deepEqual(first.targets.map((t) => t.amount), [19, 15, 15, 15]);
+    assert.equal(journal.targets(id).length, 3);
+    journal.setProgress(id, TODAY, 5);
+    assert.equal((await apply(first.version)).status, 409);
+    const second = (await preview()).json;
+    assert.deepEqual(second.targets.map((t) => t.amount), [20, 15, 15, 14]);
+    journal.setTarget(id, '2026-11-11', 3);
+    assert.equal((await apply(second.version)).status, 409);
+    assert.equal((await apply((await preview()).json.version)).status, 200);
+    assert.deepEqual(journal.targets(id).map((t) => [t.day, t.amount]), [
+      ['2026-11-09', 7], [TODAY, 20], ['2026-11-12', 15], ['2026-11-13', 15], ['2026-11-14', 14], ['2026-11-20', 10],
+    ]);
+    assert.equal(journal.subtask(id)?.done, 5);
+    for (const days of [[], [TODAY, TODAY], ['2026-11-09'], ['2026-11-15']]) {
+      assert.equal((await call(path, 'POST', { ...choice, days })).status, 400);
+    }
+  });
+
+  it('checks time before saving a partial pace plan and preserves completed and reserved units', async () => {
+    const project = journal.addProject({ name: 'Book', due: '2026-11-11' });
+    const s = journal.addSubtask(project.id, { title: 'Read', total: 20, unit: 'pages' })!;
+    journal.setProgress(s.id, TODAY, 4);
+    journal.setTarget(s.id, '2026-11-20', 2);
+    const path = '/subtasks/' + s.id + '/pace';
+    const budget = { from: '09:00', until: '20:30', dailyMinutes: 40, minutesPerUnit: 10 };
+    const body = { through: '2026-11-12', days: [TODAY, '2026-11-11', '2026-11-12'], budget };
+    const preview = () => call<{ version: string; targets: { amount: number }[]; unscheduled: number; afterDeadline: number; reservedLate: number }>(path, 'POST', body);
+    const first = (await preview()).json;
+    assert.deepEqual(first.targets.map((t) => t.amount), [7, 4, 4]);
+    assert.equal(first.unscheduled, 3);
+    assert.equal(first.afterDeadline, 4);
+    assert.equal(first.reservedLate, 2);
+    journal.addPlanBlock({ day: TODAY, label: 'Dinner', category: null, start: NOW, end: NOW + 30 * 60000 });
+    const apply = (version: string) => call(path, 'PUT', { ...body, version });
+    assert.equal((await apply(first.version)).status, 409);
+    assert.equal(journal.targets(s.id).length, 1);
+    const fresh = (await preview()).json;
+    assert.equal((await apply(fresh.version)).status, 200);
+    assert.deepEqual(journal.targets(s.id).map((t) => t.amount), [4, 4, 4, 2]);
+    assert.equal(journal.subtask(s.id)?.done, 4);
+    const full = { ...body, days: [TODAY] };
+    const empty = await call<{ version: string }>(path, 'POST', full);
+    assert.equal((await call(path, 'PUT', { ...full, version: empty.json.version })).status, 409);
+    assert.equal(journal.targets(s.id).length, 4);
+    for (const change of [{ from: '25:00' }, { until: '08:59' }, { dailyMinutes: 0 }, { minutesPerUnit: 0 }, { minutesPerUnit: 0.05 }]) {
+      assert.equal((await call(path, 'POST', { ...body, budget: { ...budget, ...change } })).status, 400);
+    }
   });
 
   it('edits the plan one day at a time', async () => {

@@ -1,4 +1,4 @@
-// The cloud's data as the engine's TrainingSource: everything loaded once per call, then
+// The cloud's data as the engine's TrainingSource: a scoped workout list and plan,
 // read in memory the way journal.ts reads SQLite (same order, same matching), so the
 // shared trainingPlan.ts gives the same answers here as on the PC.
 //
@@ -21,19 +21,15 @@ export interface Loaded {
   settings: Doc<'settings'>[];
 }
 
-export async function loadAll(ctx: QueryCtx): Promise<Loaded> {
-  const [plans, days, exercises, supersets, workouts, checkpoints, bodyGoals, weighIns, settings] = await Promise.all([
+/** Load only the plan tables needed for suggestions and summaries. */
+export async function loadTraining(ctx: QueryCtx, workouts: Doc<'workouts'>[]): Promise<Loaded> {
+  const [plans, days, exercises, supersets] = await Promise.all([
     ctx.db.query('plans').collect(),
     ctx.db.query('planDays').collect(),
     ctx.db.query('planExercises').collect(),
     ctx.db.query('supersets').collect(),
-    ctx.db.query('workouts').filter((q) => q.neq(q.field('deleted'), true)).collect(),
-    ctx.db.query('checkpoints').collect(),
-    ctx.db.query('bodyGoals').collect(),
-    ctx.db.query('weighIns').collect(),
-    ctx.db.query('settings').collect(),
   ]);
-  return { plans, days, exercises, supersets, workouts, checkpoints, bodyGoals, weighIns, settings };
+  return { plans, days, exercises, supersets, workouts, checkpoints: [], bodyGoals: [], weighIns: [], settings: [] };
 }
 
 /** The plan "today" follows: the one marked active, else the oldest. */
