@@ -70,16 +70,20 @@ interface AppJournal {
 const OPEN_KEY = 'phoneApps.open';
 
 /** Saves the app sessions in a set of events as Phone entries. The same events twice add nothing new. */
-export function recordAppEvents(journal: AppJournal, events: AppEvent[], now = Date.now()): { added: number } {
+export function recordAppEvents(journal: AppJournal, events: AppEvent[], now = Date.now(), through = now): { added: number } {
   const stored = journal.get(OPEN_KEY);
   const open: Record<string, { app: string; at: number }> = {};
   if (stored && typeof stored === 'object') {
     for (const [k, v] of Object.entries(stored as Record<string, unknown>)) {
       const o = v as { app?: unknown; at?: unknown };
-      if (typeof o?.app === 'string' && typeof o.at === 'number' && now - o.at <= APP_STALE_MS) open[k] = { app: o.app, at: o.at };
+      if (typeof o?.app === 'string' && typeof o.at === 'number') open[k] = { app: o.app, at: o.at };
     }
   }
   const result = sessionsFromAppEvents(events, open);
+  // A valid close may already be in this batch, even if the PC was off for days.
+  for (const [key, pending] of Object.entries(result.open)) {
+    if (through - pending.at > APP_STALE_MS) delete result.open[key];
+  }
   // A session split across two pulls (leaving the app just as رقيب synced) is joined back up here.
   for (const s of result.sessions) {
     if (!journal.joinEntry?.(appLabel(s.app), s.start, s.end, APP_JOIN_GAP_MS)) journal.addEntry({ start: s.start, end: s.end, label: appLabel(s.app), category: appCategory(s.app) }, now);

@@ -11,10 +11,10 @@ import type { ExerciseState } from './trainingPlan.ts';
 import { bodyFigureSvg } from './bodyFigure.ts';
 import { dataDir } from './config.ts';
 import type { GymTarget } from './gymSync.ts';
-import { convexQuery, loadGymTarget } from './gymSync.ts';
+import { convexQuery, loadGymTarget, restFrom } from './gymSync.ts';
 import type { MuscleLoad, PlanLoad, Verdict } from './muscles.ts';
 import { planLoad, verdict } from './muscles.ts';
-import { strengthBalance, strengthFocus, strengthGains, strengthScores, strengthTrend } from './strength.ts';
+import { liftRules, strengthBalance, strengthFocus, strengthGains, strengthScores, strengthTrend } from './strength.ts';
 import { dashboard, exerciseState, nextPlanDay, planStates, todayView } from './trainingPlan.ts';
 
 type Body = Record<string, unknown>;
@@ -63,9 +63,21 @@ export function exerciseDetail(journal: Journal, id: number, today: string) {
     exerciseState(exercise, days.find((d) => d.id === exercise.dayId)?.name ?? '?', journal.trainingSets([exercise.name, ...exercise.aliases]), today);
   const labels = new Map(journal.checkpoints().map((c) => [c.day, c.label]));
   const checkpoints = exercise.goals.map((g) => ({ ...g, label: labels.get(g.day) ?? g.day }));
+  // Every checkpoint the plan has, for editing: a lift with no goals yet can be given them.
+  const goalDays = [...new Set([...labels.keys(), ...exercise.goals.map((g) => g.day)])].sort()
+    .map((d) => ({ day: d, label: labels.get(d) ?? d, weight: exercise.goals.find((g) => g.day === d)?.weight ?? null }));
+  // Every set of each session, the lighter and flagged ones too, for correcting what was logged.
+  const all = journal.trainingSets([exercise.name, ...exercise.aliases]);
+  const sessions = state.sessions.map((s) => ({
+    ...s,
+    name: journal.workout(s.workoutId)?.name ?? '',
+    sets: all.filter((x) => x.workoutId === s.workoutId).map((x) => ({ id: x.setId, weight: x.weight, reps: x.reps, flag: x.flag })),
+  }));
   return {
     ...state,
+    sessions,
     checkpoints,
+    goalDays,
     expectedToday: expectedOn(exercise.goals, today),
     days,
   };
@@ -78,9 +90,15 @@ export function strengthView(journal: Journal, date: string, standards: 'men' | 
   const scores = strengthScores(sets, weighIns, date, standards);
   const balance = strengthBalance(scores);
   const trend = strengthTrend(sets, weighIns, date, standards);
+  // Show current plan links independently of the historical scores. A lift
+  // can be on more than one day and can count toward multiple muscles.
+  const days = new Map(journal.planDays().map((d) => [d.id, d.name]));
+  const planLifts = journal.planExercises().flatMap((e) =>
+    liftRules(e.name).map(({ group }) => ({ group, id: e.id, name: e.name, day: days.get(e.dayId) })));
   return {
     standards,
     scores,
+    planLifts,
     balance,
     focus: strengthFocus(scores, balance),
     trend,
@@ -123,17 +141,19 @@ function exerciseChange(raw: Body, days: number[]): PlanExerciseChange & { goals
 interface ViewExercise { name: string; sets: number; repMin: number; repMax: number; note: string | null }
 interface ViewPlan { name: string; note: string | null; active: boolean; days: { name: string; note: string | null; exercises: ViewExercise[] }[] }
 
-/** Where the phone's plans are; replaced in tests. */
+type PlanFetch = NonNullable<Parameters<typeof convexQuery>[3]>;
+/** Bound only the interactive lookup. Background sync has its own lifecycle. */
 export const plansSource = {
   target: (): GymTarget | null => loadGymTarget(dataDir()),
-  fetch: undefined as Parameters<typeof convexQuery>[3],
+  fetch: fetch as (url: string, init: Parameters<PlanFetch>[1] & { signal: AbortSignal }) => ReturnType<PlanFetch>,
+  timeoutMs: 5000,
 };
 
 /**
  * Every plan to look at: the phone's (where plans are made and edited) when this PC syncs with
  * the gym app, else this PC's own one plan. Each comes with its weekly sets per muscle.
  */
-export async function plansView(journal: Journal): Promise<{ source: 'phone' | 'pc'; error: string | null; plans: (ViewPlan & { load: Omit<PlanLoad, 'muscles'> & { muscles: (MuscleLoad & { verdict: Verdict })[] } })[] }> {
+export async function plansView(journal: Journal, localOnly = false): Promise<{ source: 'phone' | 'pc'; phoneAvailable: boolean; error: string | null; plans: (ViewPlan & { load: Omit<PlanLoad, 'muscles'> & { muscles: (MuscleLoad & { verdict: Verdict })[] } })[] }> {
   const withLoad = (p: ViewPlan) => {
     const load = planLoad(p.days);
     return { ...p, load: { ...load, muscles: load.muscles.map((m) => ({ ...m, verdict: verdict(m) })) } };
@@ -146,17 +166,28 @@ export async function plansView(journal: Journal): Promise<{ source: 'phone' | '
     };
   };
   let error: string | null = null;
+  let phoneAvailable = false;
+  let signal: AbortSignal | undefined;
   try {
-    const target = plansSource.target();
-    if (target) {
-      const plans = (await convexQuery(target, 'sync:plans', {}, plansSource.fetch)) as ViewPlan[];
-      return { source: 'phone', error: null, plans: plans.map(withLoad) };
+    const target = journal.get('privacy.off.gym') === true ? null : plansSource.target();
+    phoneAvailable = target !== null;
+    if (target && !localOnly) {
+      const deadline = AbortSignal.timeout(plansSource.timeoutMs);
+      signal = deadline;
+      const plans = (await convexQuery(target, 'sync:plans', {}, (url, init) =>
+        plansSource.fetch(url, { ...init, signal: deadline }))) as ViewPlan[];
+      if (journal.get('privacy.off.gym') === true) phoneAvailable = false;
+      else if (!plans.length) error = 'No plans are saved in the gym app yet.';
+      else return { source: 'phone', phoneAvailable, error: null, plans: plans.map(withLoad) };
     }
   } catch (e) {
-    const text = (e as Error).message;
-    error = /Could not find public function/.test(text) ? 'The gym app is not updated yet: deploy it to see the phone\'s plans here.' : `Couldn't reach the gym app: ${text}`;
+    // Avoid exposing configuration paths or remote error details in the window.
+    error = !phoneAvailable ? 'Check the gym app connection settings.'
+      : signal?.aborted ? 'The gym app took too long to respond.'
+      : /Could not find public function/.test(String(e)) ? 'The gym app is not updated yet.'
+      : 'Couldn’t load plans from the gym app.';
   }
-  return { source: 'pc', error, plans: [withLoad(pcPlan())] };
+  return { source: 'pc', phoneAvailable, error, plans: [withLoad(pcPlan())] };
 }
 
 /** Handles a training route; false when the route isn't one of these. */
@@ -170,11 +201,30 @@ export async function trainingRoutes(journal: Journal, method: string, route: st
     const asked = url.searchParams.get('day');
     // A plan day already started that day stays up; else the next in the rotation.
     const started = journal.workouts(date).filter((w) => w.planDayId).at(-1)?.planDayId ?? null;
-    const dayId = asked ? Number(asked) : (started ?? nextPlanDay(journal));
+    const next = nextPlanDay(journal, date);
+    const dayId = asked ? Number(asked) : (started ?? next);
     if (dayId === null) throw new HttpError(404, 'the plan has no days');
     const view = todayView(journal, date, dayId);
     if (!view) throw new HttpError(404, 'no such plan day');
-    return done(200, { ...view, exercises: view.exercises.map((e) => ({ ...e, state: brief(e.state) })), next: nextPlanDay(journal) });
+    const timing = view.workoutId === null ? null : journal.workoutTiming(view.workoutId);
+    const workout = timing ? { ...timing, finished: !!timing.finished, linked: !!timing.linked } : null;
+    // The target for this session uses only prior days. Its recap can include
+    // the sets just saved, but never a session logged after the selected date.
+    const after = workout?.finished ? planStates(journal, date).states : [];
+    const exercises = view.exercises.map((e) => {
+      const { id, name, note, laterSlot } = e.state.exercise;
+      const result = after.find((s) => s.exercise.id === id);
+      const current = result?.sessions.find((s) => s.workoutId === view.workoutId);
+      const prior = e.state.comparedWith === 'plan day' ? dayId : null;
+      const previous = e.state.sessions.filter((s) => s.planDayId === prior).at(-1);
+      const recap = current && result ? {
+        current: { weight: current.weight, reps: current.reps },
+        previous: previous ? { workoutId: previous.workoutId, day: previous.day, weight: previous.weight, reps: previous.reps } : null,
+        next: { weight: result.suggestion.weight, sets: result.suggestion.sets, reason: result.suggestion.setsReason ?? current.verdict.message },
+      } : null;
+      return { ...e, state: brief(e.state), restSeconds: restFrom(name, note, laterSlot), recap };
+    });
+    return done(200, { ...view, workout, exercises, next });
   }
 
   // One set of a planned exercise, logged into that day's workout for the plan day.
@@ -185,24 +235,48 @@ export async function trainingRoutes(journal: Journal, method: string, route: st
     if (!exercise) throw new HttpError(404, 'no such plan exercise');
     const weight = num(raw['weight'], 'Weight', { min: 0, max: 1000 });
     const reps = num(raw['reps'], 'Reps', { min: 0, max: 1000, whole: true });
-    const planDay = journal.planDays().find((d) => d.id === exercise.dayId);
-    let workout = journal.planWorkout(date, exercise.dayId);
-    workout ??= journal.addWorkout({ day: date, start: null, name: planDay?.name ?? 'Workout', kind: 'strength', minutes: null, calories: null, note: null, source: 'manual', externalId: null, planDayId: exercise.dayId }, now);
-    const existing = workout.sets.find((s) => [exercise.name, ...exercise.aliases].some((n) => n.toLowerCase() === s.exercise.toLowerCase()));
-    journal.addSets(workout.id, existing?.exercise ?? exercise.name, [{ reps, weight: weight === 0 && exercise.bodyweight ? null : weight, rpe: null, seconds: null, distance: null }]);
-    if (raw['formReset'] !== undefined || raw['note'] !== undefined) {
-      journal.setExerciseLog(workout.id, existing?.exercise ?? exercise.name, {
-        ...(raw['formReset'] !== undefined ? { formReset: bool(raw['formReset'], 'Form reset') } : {}),
-        ...(raw['note'] !== undefined ? { note: noteOf(raw['note']) } : {}),
-      });
-    }
+    const saved = journal.logPlannedSet(exercise, {
+      date, weight, reps,
+      ...(raw['requestId'] !== undefined ? { requestId: text(raw['requestId'], 'Request ID', 100) } : {}),
+      ...(raw['expectedSets'] !== undefined ? { expectedSets: num(raw['expectedSets'], 'Set count', { whole: true, max: 1e9 }) } : {}),
+      ...(raw['formReset'] !== undefined ? { formReset: bool(raw['formReset'], 'Form reset') } : {}),
+      ...(raw['note'] !== undefined ? { note: noteOf(raw['note']) } : {}),
+    }, now);
+    if ('conflict' in saved) throw new HttpError(409, saved.conflict);
     const view = todayView(journal, date, exercise.dayId);
     const entry = view?.exercises.find((e) => e.state.exercise.id === exercise.id);
-    return done(201, entry ? { ...entry, state: brief(entry.state), workoutId: workout.id } : { workoutId: workout.id });
+    return done(saved.replayed ? 200 : 201, entry ? { ...entry, state: brief(entry.state), ...saved } : saved);
   }
 
   if ((m = /^\/training\/sets\/(\d+)$/.exec(route)) && method === 'DELETE') {
     return done(journal.deleteSet(Number(m[1])) ? 204 : 404);
+  }
+
+  // Corrects the sets of a planned exercise in any workout, however it was logged.
+  if ((m = /^\/training\/sessions\/(\d+)$/.exec(route)) && method === 'PUT') {
+    const raw = ((await readJson(request)) ?? {}) as Body;
+    const workout = journal.workout(Number(m[1]));
+    if (!workout) throw new HttpError(404, 'no such workout');
+    const exercise = journal.planExercise(num(raw['exerciseId'], 'Exercise', { min: 1, max: 1e9, whole: true }));
+    if (!exercise) throw new HttpError(404, 'no such plan exercise');
+    const names = new Set([exercise.name, ...exercise.aliases].map((n) => n.toLowerCase()));
+    const mine = new Map(workout.sets.filter((s) => names.has(s.exercise.toLowerCase())).map((s) => [s.id, s]));
+    const known = (value: unknown) => {
+      const set = mine.get(value as number);
+      if (!set) throw new HttpError(409, 'These sets have changed since: reload the page');
+      return set;
+    };
+    if (!Array.isArray(raw['sets']) || raw['sets'].length > 50) throw new HttpError(400, 'sets must be a list of up to 50 { id, weight, reps }');
+    if (!Array.isArray(raw['removed'])) throw new HttpError(400, 'removed must be a list of set ids');
+    const removed = raw['removed'].map((id) => known(id).id);
+    const sets = (raw['sets'] as Body[]).map((s) => {
+      const old = s['id'] === null || s['id'] === undefined ? null : known(s['id']);
+      // Below 0 is help from a machine or band on a bodyweight lift.
+      const kg = num(s['weight'], 'Weight', { min: exercise.bodyweight ? -500 : 0, max: 1000 });
+      return { id: old?.id ?? null, weight: kg === 0 && exercise.bodyweight ? null : kg, reps: num(s['reps'], 'Reps', { min: 0, max: 1000, whole: true }) };
+    });
+    journal.fixSets(workout.id, [...mine.values()][0]?.exercise ?? exercise.name, sets, removed);
+    return done(204);
   }
 
   // A form reset or note on a planned exercise in that day's workout.
@@ -226,7 +300,7 @@ export async function trainingRoutes(journal: Journal, method: string, route: st
     return done(200, { today, days, checkpoints: journal.checkpoints(), bodyGoals: journal.bodyGoals(), exercises: states.map(brief) });
   }
 
-  if (method === 'GET' && route === '/training/plans') return done(200, await plansView(journal));
+  if (method === 'GET' && route === '/training/plans') return done(200, await plansView(journal, url.searchParams.get('source') === 'pc'));
 
   if (method === 'POST' && route === '/training/exercises') {
     const raw = ((await readJson(request)) ?? {}) as Body;

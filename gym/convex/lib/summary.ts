@@ -78,9 +78,8 @@ export function summarize(source: TrainingSource, w: SummaryWorkout, previous: S
   const days = source.planDays();
   const dayName = days.find((d) => d.id === w.planDayNum)?.name ?? w.name;
   const planned = source.planExercises().filter((e) => e.dayId === w.planDayNum);
-  const checkpoints = source.checkpoints();
   const names = [...new Set([...planned.flatMap((e) => [e.name, ...e.aliases]), ...w.sets.map((s) => s.exercise)].map((n) => n.toLowerCase()))];
-  const history = source.trainingSets(names);
+  const history = source.trainingSets(names).filter((s) => s.day < w.day || (s.day === w.day && s.workoutId <= w.num));
   const used = new Set<string>();
   const gaps = gapsBetweenSets(w.sets);
 
@@ -144,7 +143,7 @@ export function summarize(source: TrainingSource, w: SummaryWorkout, previous: S
     workout: { num: w.num, day: w.day, name: dayName, start: w.start, end: w.end, minutes: minutesOf(w) },
     totals: {
       sets: w.sets.length,
-      plannedSets: planned.reduce((n, e) => n + e.sets, 0),
+      plannedSets: exercises.reduce((n, e) => n + (e.plannedSets ?? 0), 0),
       reps: w.sets.reduce((n, s) => n + (s.reps ?? 0), 0),
       volume: volumeOf(w.sets),
       exercises: exercises.filter((e) => e.logged.length).length,

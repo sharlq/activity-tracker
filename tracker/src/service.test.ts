@@ -8,6 +8,7 @@ import type { Config } from './config.ts';
 import type { GamepadState } from './gamepad.ts';
 import { pause, requestStop } from './control.ts';
 import { Logger } from './logger.ts';
+import { Journal, OPEN_FOCUS_MS } from './journal.ts';
 import type { ForegroundWindow, SystemProbe } from './sampler.ts';
 import type { RunningService } from './service.ts';
 import { dbPath, startService } from './service.ts';
@@ -357,6 +358,181 @@ describe('service: welcome back', () => {
     rmSync(dir, { recursive: true, force: true });
   });
 
+  it('delivers scheduled reminders during focus and groups routine prompts at the end', () => {
+    mock.timers.enable({ apis: ['setInterval', 'Date'], now: T0 });
+    const journal = new Journal(dbPath());
+    try {
+      journal.set('settings', { morning: { enabled: true, from: '11:00', until: '13:00' } });
+      journal.addReminder('Appointment', { type: 'at', times: ['12:01'], days: [new Date(T0).getDay()] });
+      const task = journal.addTask('2026-11-05', 'Draft');
+      journal.startFocus(task.id, 2);
+      const opened: string[] = [];
+      const messages: string[] = [];
+      const lines: string[] = [];
+      service = startService(CONFIG, probe, new Logger({ file: join(dir, 'test.log') }), {
+        openWindow: (url) => opened.push(url),
+        notifier: { show: async (toast) => { messages.push(toast.title); lines.push(...toast.lines); } },
+      });
+      for (let i = 0; i < 65; i++) mock.timers.tick(1000);
+      assert.deepEqual(opened, []);
+      assert.deepEqual(messages, ['Appointment']);
+      for (let i = 0; i < 65; i++) mock.timers.tick(1000);
+      assert.deepEqual(messages, ['Appointment', 'Focus session finished']);
+      assert.match(lines.at(-1) ?? '', /morning/);
+      assert.equal(journal.tasks(task.day)[0]?.doneAt, null);
+    } finally {
+      journal.close();
+    }
+  });
+
+  it('keeps prompts held back during focus across a restart', () => {
+    mock.timers.enable({ apis: ['setInterval', 'Date'], now: T0 });
+    const journal = new Journal(dbPath());
+    try {
+      journal.set('settings', { evening: { enabled: true, at: '12:00', lateAfter: '23:00' } });
+      const session = journal.startFocus(journal.addTask('2026-11-05', 'Draft').id, 60);
+      const lines: string[] = [];
+      const run = () => {
+        service = startService(CONFIG, probe, new Logger({ file: join(dir, 'test.log') }), {
+          notifier: { show: async (toast) => { lines.push(...toast.lines); } },
+        });
+        for (let i = 0; i < 15; i++) mock.timers.tick(1000);
+      };
+      run();
+      assert.equal(journal.get('state.eveningShown'), '2026-11-05');
+      service?.stop();
+      run();
+      assert.deepEqual(lines, []);
+      service?.stop();
+      // Ended while the recorder was off.
+      journal.stopFocus(session?.id ?? '');
+      run();
+      assert.deepEqual(lines, ['Ready to review · evening log']);
+      service?.stop();
+      run();
+      assert.equal(lines.length, 1);
+    } finally { journal.close(); }
+  });
+
+  it('offers yesterday’s evening log after a night off, and drops older prompts', () => {
+    mock.timers.enable({ apis: ['setInterval', 'Date'], now: T0 });
+    const journal = new Journal(dbPath());
+    try {
+      journal.set('settings', { morning: { enabled: false }, evening: { enabled: false } });
+      const lines: string[] = [];
+      const run = (evening: string) => {
+        journal.set('state.focusHeld', { pages: { morning: '2026-11-04', evening }, breaks: [], expires: T0 - 20 * 60 * MINUTE, open: false });
+        service = startService(CONFIG, probe, new Logger({ file: join(dir, 'test.log') }), {
+          notifier: { show: async (toast) => { lines.push(...toast.lines); } },
+        });
+        for (let i = 0; i < 10; i++) mock.timers.tick(1000);
+        service.stop();
+      };
+      run('2026-11-03');
+      assert.deepEqual(lines, []);
+      run('2026-11-04');
+      assert.deepEqual(lines, ['Ready to review · yesterday’s evening log']);
+    } finally { journal.close(); }
+  });
+
+  it('ends a forgotten open-ended session and gives back the prompts it held', () => {
+    mock.timers.enable({ apis: ['setInterval', 'Date'], now: T0 });
+    const journal = new Journal(dbPath());
+    try {
+      journal.set('settings', { evening: { enabled: true, at: '12:00', lateAfter: '23:00' } });
+      journal.startFocus(journal.addTask('2026-11-05', 'Draft').id, null, T0 - OPEN_FOCUS_MS + MINUTE);
+      const lines: string[] = [];
+      service = startService(CONFIG, probe, new Logger({ file: join(dir, 'test.log') }), {
+        notifier: { show: async (toast) => { lines.push(...toast.lines); } },
+      });
+      for (let i = 0; i < 55; i++) mock.timers.tick(1000);
+      assert.deepEqual(lines, []);
+      for (let i = 0; i < 15; i++) mock.timers.tick(1000);
+      assert.deepEqual(lines, ['Ready to review · evening log']);
+    } finally { journal.close(); }
+  });
+
+  it('rechecks deferred gaps when focus ends so a private break never prompts again', () => {
+    mock.timers.enable({ apis: ['setInterval', 'Date'], now: T0 });
+    const journal = new Journal(dbPath());
+    try {
+      const task = journal.addTask('2026-11-05', 'Draft');
+      journal.startFocus(task.id, 30);
+      const lines: string[] = [];
+      service = startService(CONFIG, probe, new Logger({ file: join(dir, 'test.log') }), {
+        notifier: { show: async (toast) => { lines.push(...toast.lines); } },
+      });
+      const advance = (seconds: number) => {
+        for (let i = 0; i < seconds; i++) mock.timers.tick(1000);
+      };
+      advance(10);
+      locked = true;
+      advance(20 * 60);
+      locked = false;
+      lastInputAt = Date.now();
+      advance(10);
+      journal.markPrivate(T0, lastInputAt);
+      advance(10 * 60);
+      assert.ok(lines.length);
+      assert.doesNotMatch(lines.join(' '), /unlogged time/);
+    } finally { journal.close(); }
+  });
+
+  it('resumes break prompts after the quiet hour without muting scheduled reminders', async () => {
+    mock.timers.enable({ apis: ['setInterval', 'Date'], now: T0 });
+    const journal = new Journal(dbPath());
+    try {
+      journal.set('settings', { back: { mode: 'toast' } });
+      journal.set('state.breakPauseUntil', T0 + 60 * MINUTE);
+      journal.addReminder('Appointment', { type: 'at', times: ['12:01'], days: [new Date(T0).getDay()] });
+      const messages: string[] = [];
+      service = startService({ ...CONFIG, api: { port: 0 } }, probe, new Logger({ file: join(dir, 'test.log') }), {
+        apiToken: 'e'.repeat(64), tokenFile: join(dir, 'token.txt'),
+        notifier: { show: async toast => { messages.push(toast.title); } },
+      });
+      for (let i = 0; i < 50 && !existsSync(join(dir, 'api.json')); i++) await new Promise(r => setTimeout(r, 20));
+      const advance = (seconds: number) => {
+        for (let i = 0; i < seconds; i++) mock.timers.tick(1000);
+      };
+      const takeBreak = () => {
+        locked = true;
+        advance(31 * 60);
+        locked = false;
+        lastInputAt = Date.now();
+        advance(10);
+      };
+      advance(65);
+      takeBreak();
+      assert.deepEqual(messages, ['Appointment']);
+      takeBreak();
+      assert.deepEqual(messages, ['Appointment', 'Welcome back']);
+    } finally { journal.close(); }
+  });
+
+  it('shows only the remaining time in a return notification after a partially private break', async () => {
+    mock.timers.enable({ apis: ['setInterval', 'Date'], now: T0 });
+    const journal = new Journal(dbPath());
+    try {
+      journal.set('settings', { back: { mode: 'toast' } });
+      const lines: string[] = [];
+      service = startService({ ...CONFIG, api: { port: 0 } }, probe, new Logger({ file: join(dir, 'test.log') }), {
+        apiToken: 'e'.repeat(64),
+        tokenFile: join(dir, 'token.txt'),
+        notifier: { show: async (toast) => { if (toast.title === 'Welcome back') lines.push(...toast.lines); } },
+      });
+      for (let i = 0; i < 50 && !existsSync(join(dir, 'api.json')); i++) await new Promise((r) => setTimeout(r, 20));
+      for (let i = 0; i < 10; i++) mock.timers.tick(1000);
+      locked = true;
+      for (let i = 0; i < 40 * 60; i++) mock.timers.tick(1000);
+      journal.markPrivate(T0, T0 + 20 * MINUTE);
+      locked = false;
+      lastInputAt = Date.now();
+      for (let i = 0; i < 5; i++) mock.timers.tick(1000);
+      assert.match(lines[0] ?? '', /12:20–12:40/);
+      assert.doesNotMatch(lines.join(' '), /12:00/);
+    } finally { journal.close(); }
+  });
+
   it('opens the small window asking about the time away, once you unlock after a gap', async () => {
     // Real timeouts let the API start listening; the clock and ticks are mocked.
     mock.timers.enable({ apis: ['setInterval', 'Date'], now: T0 });
@@ -387,6 +563,16 @@ describe('service: welcome back', () => {
     assert.equal(url.searchParams.get('go'), 'back');
     assert.equal(url.searchParams.get('away'), `${leftAt}-${lastInputAt}`);
     assert.deepEqual(opened[0]!.size, [560, 720]);
+
+    // The next absence has 10 minutes left after marking time private from a phone.
+    locked = true;
+    advance(25 * MINUTE);
+    const journal = new Journal(dbPath());
+    try { journal.markPrivate(lastInputAt, Date.now() - 10 * MINUTE); } finally { journal.close(); }
+    locked = false;
+    lastInputAt = Date.now();
+    advance(5000);
+    assert.equal(opened.length, 1, 'no follow-up for less than the configured minimum');
 
     // A short break afterwards doesn't ask again.
     locked = true;

@@ -505,6 +505,102 @@ const MIGRATIONS: string[] = [
     logged_ms  INTEGER NOT NULL
   );
   `,
+  // Each reminder notification, and when Done was pressed on it (reminderDone.ts). Older
+  // notifications have no row: nothing was recorded for them.
+  `
+  CREATE TABLE reminder_fires (
+    id          INTEGER PRIMARY KEY,
+    reminder_id INTEGER NOT NULL REFERENCES reminders (id) ON DELETE CASCADE,
+    key         TEXT NOT NULL UNIQUE,
+    slot_ms     INTEGER NOT NULL,
+    shown_ms    INTEGER NOT NULL,
+    done_ms     INTEGER
+  );
+  CREATE INDEX idx_reminder_fires_slot ON reminder_fires (slot_ms);
+  `,
+  // Was: a table for writing workouts into Google Health's notes, taken out before it was used.
+  '',
+  'DROP TABLE IF EXISTS workout_health_notes;',
+  // A short reminder of where to pick up a task after an interruption.
+  'ALTER TABLE tasks ADD COLUMN resume_note TEXT;',
+  // Keep the identity after acknowledgement so an old pull cannot restore a deleted workout.
+  'CREATE TABLE deleted_workouts (id INTEGER PRIMARY KEY, created_ms INTEGER NOT NULL, acknowledged INTEGER NOT NULL DEFAULT 0);',
+  'CREATE TABLE day_templates (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL UNIQUE COLLATE NOCASE, blocks TEXT NOT NULL);',
+  `CREATE TABLE focus_session (
+    id TEXT PRIMARY KEY, task_id INTEGER NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+    started_ms INTEGER NOT NULL, ends_ms INTEGER
+  );
+  CREATE TRIGGER finish_task_focus AFTER UPDATE OF done_ms ON tasks WHEN NEW.done_ms IS NOT NULL
+    BEGIN DELETE FROM focus_session WHERE task_id = NEW.id; END;`,
+  `ALTER TABLE plan_blocks ADD COLUMN fixed INTEGER NOT NULL DEFAULT 0;
+  CREATE TABLE plan_changes (
+    id INTEGER PRIMARY KEY AUTOINCREMENT, day TEXT NOT NULL, block_id INTEGER NOT NULL,
+    moved_id INTEGER, original TEXT NOT NULL, revised TEXT NOT NULL, moved TEXT, undoable INTEGER NOT NULL DEFAULT 1
+  );
+  CREATE INDEX changes_by_day ON plan_changes(day);
+  CREATE TRIGGER edited_plan AFTER UPDATE ON plan_blocks
+    BEGIN UPDATE plan_changes SET undoable = 0 WHERE block_id = OLD.id OR moved_id = OLD.id; END;
+  CREATE TRIGGER deleted_plan AFTER DELETE ON plan_blocks
+    BEGIN UPDATE plan_changes SET undoable = 0 WHERE block_id = OLD.id OR moved_id = OLD.id; END;`,
+  `CREATE TABLE experiments (
+    id INTEGER PRIMARY KEY AUTOINCREMENT, week TEXT NOT NULL UNIQUE, title TEXT NOT NULL, metric TEXT NOT NULL, dates TEXT NOT NULL
+  );`,
+  `ALTER TABLE tasks ADD COLUMN from_task INTEGER REFERENCES tasks(id) ON DELETE SET NULL;
+  ALTER TABLE tasks ADD COLUMN original INTEGER REFERENCES tasks(id) ON DELETE SET NULL;
+  ALTER TABLE tasks ADD COLUMN moves INTEGER NOT NULL DEFAULT 0;
+  ALTER TABLE tasks ADD COLUMN later INTEGER NOT NULL DEFAULT 0;
+  CREATE UNIQUE INDEX task_successor ON tasks(from_task) WHERE from_task IS NOT NULL;
+  CREATE INDEX task_origin ON tasks(original);
+  CREATE INDEX task_later ON tasks(day) WHERE later = 1;`,
+  // A delayed retry must not recreate a deleted workout. Retain only the
+  // request identity and a fingerprint, never a second copy of a note.
+  `CREATE TABLE training_set_receipts (
+    request_id TEXT PRIMARY KEY, fingerprint TEXT NOT NULL, workout_id INTEGER NOT NULL
+  ) WITHOUT ROWID;`,
+  'ALTER TABLE workouts ADD COLUMN finished INTEGER NOT NULL DEFAULT 0;',
+  `CREATE TABLE quick_notes (
+    id INTEGER PRIMARY KEY AUTOINCREMENT, request_id TEXT NOT NULL UNIQUE,
+    day TEXT NOT NULL, kind TEXT NOT NULL CHECK (kind IN ('idea', 'note')),
+    text TEXT NOT NULL, created_ms INTEGER NOT NULL, reviewed INTEGER NOT NULL DEFAULT 0
+  );
+  CREATE INDEX quick_notes_by_day ON quick_notes(day, id);`,
+  `CREATE TABLE private_times (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    start_ms INTEGER NOT NULL, end_ms INTEGER NOT NULL CHECK (end_ms > start_ms),
+    UNIQUE (start_ms, end_ms)
+  );
+  CREATE INDEX private_times_by_end ON private_times(end_ms);`,
+  // The decision survives reopening a task and manual corrections to project history.
+  `CREATE TABLE task_targets (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    task_id INTEGER NOT NULL UNIQUE REFERENCES tasks(id) ON DELETE CASCADE,
+    subtask_id INTEGER NOT NULL REFERENCES subtasks(id) ON DELETE CASCADE,
+    amount INTEGER CHECK (amount >= 0), counted_day TEXT, counted_unit TEXT
+  );
+  CREATE INDEX task_targets_subtask ON task_targets(subtask_id);`,
+  // A recorder from before deleted_workouts can still share this database, and pulls or numbers
+  // workouts without looking there. So the database itself keeps a deleted phone workout out (ids
+  // from 100000000 are the phone's), and lets go of a PC workout's id once it is used again.
+  `CREATE TRIGGER keep_workout_deleted BEFORE INSERT ON workouts
+    WHEN NEW.id >= 100000000 AND EXISTS (SELECT 1 FROM deleted_workouts WHERE id = NEW.id)
+    BEGIN SELECT RAISE(IGNORE); END;
+  CREATE TRIGGER keep_sets_deleted BEFORE INSERT ON workout_sets
+    WHEN NEW.workout_id >= 100000000 AND EXISTS (SELECT 1 FROM deleted_workouts WHERE id = NEW.workout_id)
+    BEGIN SELECT RAISE(IGNORE); END;
+  CREATE TRIGGER keep_logs_deleted BEFORE INSERT ON exercise_logs
+    WHEN NEW.workout_id >= 100000000 AND EXISTS (SELECT 1 FROM deleted_workouts WHERE id = NEW.workout_id)
+    BEGIN SELECT RAISE(IGNORE); END;
+  CREATE TRIGGER keep_slot_deleted BEFORE INSERT ON entries
+    WHEN NEW.workout_id >= 100000000 AND EXISTS (SELECT 1 FROM deleted_workouts WHERE id = NEW.workout_id)
+    BEGIN SELECT RAISE(IGNORE); END;
+  CREATE TRIGGER reuse_workout_id AFTER INSERT ON workouts WHEN NEW.id < 100000000
+    BEGIN DELETE FROM deleted_workouts WHERE id = NEW.id; END;`,
+  // A daily goal can reference a task without changing either completion record.
+  `CREATE TABLE goal_tasks (
+    goal_id INTEGER PRIMARY KEY REFERENCES goals(id) ON DELETE CASCADE,
+    task_id INTEGER NOT NULL REFERENCES tasks(id) ON DELETE CASCADE
+  );
+  CREATE INDEX goal_tasks_task ON goal_tasks(task_id);`,
 ];
 
 /** Brings a database up to the newest schema. Safe to call from several connections. */
@@ -641,13 +737,17 @@ export class Store {
           this.db.prepare('DELETE FROM audio_events WHERE end_ms < ?').run(cutoffMs).changes +
           this.db.prepare('DELETE FROM screen_events WHERE end_ms < ?').run(cutoffMs).changes +
           this.db.prepare('DELETE FROM entries WHERE end_ms < ?').run(cutoffMs).changes +
+          this.db.prepare('DELETE FROM private_times WHERE end_ms < ?').run(cutoffMs).changes +
           this.db.prepare('DELETE FROM tasks WHERE day < ?').run(day).changes +
           this.db.prepare('DELETE FROM checkins WHERE day < ?').run(day).changes +
           this.db.prepare('DELETE FROM goals WHERE day < ?').run(day).changes +
           this.db.prepare('DELETE FROM plan_blocks WHERE day < ?').run(day).changes +
+          this.db.prepare('DELETE FROM plan_changes WHERE day < ?').run(day).changes +
           this.db.prepare('DELETE FROM reviews WHERE week < ?').run(day).changes +
           this.db.prepare('DELETE FROM learnings WHERE day < ?').run(day).changes +
+          this.db.prepare('DELETE FROM quick_notes WHERE day < ?').run(day).changes +
           this.db.prepare('DELETE FROM week_aims WHERE week < ?').run(day).changes +
+          this.db.prepare('DELETE FROM experiments WHERE week < ?').run(day).changes +
           this.db.prepare('DELETE FROM proposals WHERE week < ?').run(day).changes +
           this.db.prepare('DELETE FROM progress WHERE day < ?').run(day).changes +
           this.db.prepare('DELETE FROM project_days WHERE day < ?').run(day).changes +

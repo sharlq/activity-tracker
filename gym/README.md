@@ -29,9 +29,11 @@ npm run check-parity                             # the cloud's suggestions match
    project, and `npx convex deploy` for its production deployment. Set the keys there:
    `npx convex env set GYM_KEY … --prod` and `npx convex env set SYNC_KEY … --prod`.
 2. **Your data.** Put `{ "url": "<production URL>", "syncKey": "…" }` in
-   `~/.activity-tracker/gym-sync.json`. رقيب then sends the plan and workouts when it starts
-   and when its window opens (at most every 5 minutes; results in its log). `raqib gym-sync`
-   does it now and prints the result. `CONVEX_URL=… SYNC_KEY=… npm run push-from-pc` still works.
+   `~/.activity-tracker/gym-sync.json`. The PC exchanges workouts at 11:55 PM local
+   time. If the PC is asleep or off, the next run catches up once. Failed exchanges
+   retry after five minutes while the tracker is running. Rides and phone app events
+   still import at startup, on window open and every half hour. The Gym sync switch
+   controls both background jobs. `raqib gym-sync` runs a manual exchange.
 3. **Vercel.** Import the GitHub repo, set *Root Directory* to `gym`, and keep *Include
    files outside the root directory* on (the functions import `../tracker/src`). Build
    command: `npx convex deploy --cmd 'npm run build'`, output `dist`. Add the
@@ -41,10 +43,53 @@ npm run check-parity                             # the cloud's suggestions match
    Shortcut on the car's Bluetooth connecting and disconnecting posts `{"kind":"start"}` or
    `{"kind":"end"}` to `https://<deployment>.convex.site/ride` with `Authorization: Bearer <RIDE_KEY>`.
    رقيب pulls them with the gym sync (every half hour) and logs each ride as *Car* under Commute.
-6. **Orders for رقيب (optional).** Nothing to set: *Orders for رقيب* in the menu, or a Shortcut
+6. **Orders for رقيب (optional).** Opt in with `"orders": true` in the PC's `gym-sync.json`.
+   Use *Orders for رقيب* in the menu, or a Shortcut
    posting `{"text": "…"}` to `https://<deployment>.convex.site/order` with
    `Authorization: Bearer <SYNC_KEY>`. They wait in `orders` (`convex/orders.ts`) until the PC
    runs them through Claude Code (see the main README, *Orders from the phone*).
+
+## Sync and corrections
+
+The first exchange checks all PC workouts. Later exchanges compare them with
+the last acknowledged contents in SQLite, including edits to old sets and notes.
+An interrupted upload resumes after the last successful batch. `raqib gym-sync --full`
+replays the PC workouts and body data for recovery. The phone still owns its plans.
+Use `--replace-plan` only when deliberately replacing the phone's plans.
+
+The Today screen subscribes separately to past recommendations and the selected
+date's workouts. Logging a set updates only the latter. The phone computes the
+live verdict with the shared training rules. After Finish, one history read prepares
+the recap and strength trend. The cache holds up to 40 results. Correcting a workout
+invalidates results from the affected day onward. Earlier recaps stay available.
+Plan and weight inputs are checked on reads. An uncached result is calculated on demand.
+
+Deploy the backend first, then publish the matching phone build. Confirm that
+the deployment matches the URL in the PC's sync settings. For an existing cloud
+development deployment, run the following from `gym` with the correct deployment
+name and URL. The inline query checks the report index without returning user data.
+
+```powershell
+npx convex run --deployment <deployment-name> --push --inline-query '!!(await ctx.db.query("reports").withIndex("by_day").first())'
+$env:VITE_CONVEX_URL = "https://<deployment-host>.convex.cloud"
+npm run build
+```
+
+A new cache can return `false`. Publish the contents of `gym/dist` to the existing
+phone site. Reopen the phone app online to pick up the new shell. Rebuild and
+restart the desktop tracker to activate the schedule. In Convex Usage, group
+Database I/O by function. The updated phone uses `training:activeWorkout` and
+`training:recommendations`. Only older clients and parity checks use `training:today`.
+
+Workouts started on the PC are read-only on the phone. Continue on the PC or
+choose another plan day on the phone. The PC can correct a phone workout.
+Desktop set removals and whole-workout deletions wait for sync. Removing a
+workout also clears its automatic training time. Manual entries stay in place.
+The PC keeps the deleted workout number and creation time to reject stale copies.
+
+Deploy the Convex functions and schema together with the updated gym app.
+Until the backend is updated, desktop workout deletions stay queued. Run
+`npm test` in `gym` to exercise the handlers with an in-memory database.
 
 ## How it fits together
 
@@ -73,3 +118,20 @@ npm run check-parity                             # the cloud's suggestions match
 - `src/`: the page. `timer.ts` counts down to a time rather than by ticks, so a locked
   screen can't make it drift; it beeps, vibrates where the phone allows (not iPhones),
   and can keep the screen on.
+
+## Recovering unsent sets
+
+Deploy the Convex schema and functions **before** the new phone build. The new
+client sends a request ID with each set and requires the matching server. Older
+clients can keep logging while the phone build rolls out.
+
+Open the production app online first. On browsers supporting service workers,
+the installed app shell can reopen with the most recently loaded plan day on
+the same date. Each new set is saved to browser storage before rest starts.
+Keep the app open or reopen it to sync. The app shows the waiting count and
+last confirmed set, with Retry for failures. A retry uses the original ID even
+if the server saved the set and the reply never reached the phone.
+
+Clearing site data removes local copies, including unsent sets. The cache is
+for this personal gym deployment. Plan edits, set edits and other actions
+still need a connection.

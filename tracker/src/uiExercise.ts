@@ -4,7 +4,7 @@ import type { IncomingMessage, ServerResponse } from 'node:http';
 import { HttpError, readJson, send } from './api.ts';
 import { parseLocalDate } from './dates.ts';
 import { parseSets, SetSpecError } from './exercise.ts';
-import type { ExerciseHistory, Journal, NewSet, NewWorkout, Workout, WorkoutChange, WorkoutKind } from './journal.ts';
+import type { ExerciseHistory, Journal, NewSet, NewWorkout, PlanDay, Workout, WorkoutChange, WorkoutKind } from './journal.ts';
 import { WORKOUT_KINDS } from './journal.ts';
 import { dayKey } from './planner.ts';
 import type { HeartSession } from './uiHeart.ts';
@@ -17,6 +17,8 @@ export interface ExerciseView {
   workouts: Workout[];
   /** Each of the 7 days up to that day, oldest first. */
   week: { day: string; sessions: number; minutes: number; volume: number }[];
+  /** The plan's days, to say which one a workout was. */
+  planDays: { id: number; name: string }[];
   /** Exercises done lately, to log again with a click. */
   recent: string[];
   /** Best set and last time for that day's exercises and the recent ones. */
@@ -104,7 +106,7 @@ export function buildExercise(journal: Journal, date: string): ExerciseView {
   const workouts = journal.workouts(date);
   const from = addDays(date, -6);
   const totals = new Map(journal.workoutTotalsBetween(from, date).map((d) => [d.day, d]));
-  const recent = journal.recentExercises();
+  const recent = journal.recentExercises(12, date);
   const names = [...new Map([...workouts.flatMap((w) => w.sets.map((s) => s.exercise)), ...recent].map((n) => [n.toLowerCase(), n])).values()];
   return {
     day: date,
@@ -113,8 +115,9 @@ export function buildExercise(journal: Journal, date: string): ExerciseView {
       const key = addDays(from, i);
       return totals.get(key) ?? { day: key, sessions: 0, minutes: 0, volume: 0 };
     }),
+    planDays: journal.planDays().map(({ id, name }) => ({ id, name })),
     recent,
-    history: journal.exerciseHistory(names),
+    history: journal.exerciseHistory(names, date),
     hearts: Object.fromEntries(
       heartSessions(workouts, journal.wearable.workoutHearts(date, date), journal.wearable.sessions(date, date), maxHrOf(journal).maxHr, journal.wearable.days(date, date)[0]?.series ?? null).sessions
         .filter((s) => s.workoutId !== null && (s.zones !== null || s.kcal !== null || s.avgHr !== null))
@@ -133,23 +136,55 @@ export async function exerciseRoutes(journal: Journal, method: string, route: st
   if (method === 'POST' && route === '/exercise/workouts') return done(201, journal.addWorkout(workoutBody(await readJson(request)), now));
   if ((m = /^\/exercise\/workouts\/(\d+)$/.exec(route))) {
     const id = Number(m[1]);
+    if (method === 'GET') {
+      const w = journal.workoutTiming(id);
+      if (!w) throw new HttpError(404, 'no such workout');
+      return done(200, { ...w, finished: !!w.finished, linked: !!w.linked });
+    }
     if (method === 'PATCH') {
+      const raw = ((await readJson(request)) ?? {}) as Body;
       const existing = journal.workout(id);
       if (!existing) throw new HttpError(404, 'no such workout');
-      const raw = ((await readJson(request)) ?? {}) as Body;
+      const move: { day?: string; planDay?: PlanDay | null } = {};
+      // Logged on the wrong date, or as the wrong day of the plan.
+      if (raw['day'] !== undefined || raw['planDayId'] !== undefined) {
+        if (existing.source === 'band') throw new HttpError(409, 'The band says when this one was');
+        const onDay = raw['day'] === undefined ? existing.day : day(raw['day']);
+        if (onDay > today) throw new HttpError(400, 'That day is still to come');
+        const planDay = raw['planDayId'] === undefined ? undefined : raw['planDayId'] === null ? null : journal.planDays().find((d) => d.id === raw['planDayId']);
+        if (planDay === undefined && raw['planDayId'] !== undefined) throw new HttpError(400, 'no such plan day');
+        if (onDay !== existing.day) move.day = onDay;
+        if (planDay !== undefined) move.planDay = planDay;
+      }
       const change: WorkoutChange = {};
       if (raw['name'] !== undefined) change.name = text(raw['name'], 'Workout', 200);
       if (raw['kind'] !== undefined) change.kind = kind(raw['kind']);
       if (raw['minutes'] !== undefined) change.minutes = amount(raw['minutes'], 'Minutes', 24 * 60);
       if (raw['calories'] !== undefined) change.calories = amount(raw['calories'], 'Calories', 10_000);
       if (raw['note'] !== undefined) change.note = raw['note'] === null || raw['note'] === '' ? null : text(raw['note'], 'Note', 2000);
-      if (raw['start'] !== undefined) change.start = start(raw['start'], existing.day);
-      return done(200, journal.updateWorkout(id, change) ?? undefined);
+      if (raw['start'] !== undefined) change.start = start(raw['start'], move.day ?? existing.day);
+      const options: { finished?: boolean; addToTimeline?: boolean } = {};
+      for (const key of ['finished', 'addToTimeline'] as const) {
+        if (raw[key] === undefined) continue;
+        if (typeof raw[key] !== 'boolean') throw new HttpError(400, key + ' must be true or false');
+        options[key] = raw[key];
+      }
+      if (options.finished && !existing.sets.length) throw new HttpError(400, 'Log a set before finishing');
+      if (options.finished && !(move.planDay === undefined ? existing.planDayId : move.planDay?.id)) throw new HttpError(400, 'Choose a plan day before finishing');
+      if (options.addToTimeline || (options.finished ?? existing.finished)) {
+        const timed = { ...existing, ...change };
+        if (timed.start === null || !timed.minutes) throw new HttpError(400, 'Choose a start time and duration');
+      }
+      const saved = journal.editWorkout(id, move, change, options);
+      if (!saved) throw new HttpError(404, 'no such workout');
+      if ('conflict' in saved) throw new HttpError(409, saved.conflict);
+      return done(200, saved);
     }
     if (method === 'DELETE') return done(journal.deleteWorkout(id) ? 204 : 404);
   }
   if ((m = /^\/exercise\/workouts\/(\d+)\/sets$/.exec(route)) && method === 'POST') {
     const { exercise, sets } = setsBody(await readJson(request));
+    if (journal.workoutTiming(Number(m[1]))?.finished) throw new HttpError(409, 'Reopen this workout before adding sets.');
     const workout = journal.addSets(Number(m[1]), exercise, sets);
     if (!workout) throw new HttpError(404, 'no such workout');
     return done(201, workout);

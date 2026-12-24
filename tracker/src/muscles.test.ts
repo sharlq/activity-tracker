@@ -94,4 +94,60 @@ describe('every plan for the window', () => {
     assert.equal(v.source, 'pc');
     assert.equal(v.error, null);
   });
+
+  it('serves a local preview without starting a lookup and respects disabled sync', async () => {
+    const j = journal();
+    let lookups = 0;
+    plansSource.target = () => ({ url: 'https://x.convex.cloud', syncKey: 's'.repeat(32) });
+    plansSource.fetch = async () => { lookups++; throw new Error('unexpected call'); };
+    const pc = await plansView(j, true);
+    assert.equal(pc.phoneAvailable, true);
+    assert.equal(pc.source, 'pc');
+    assert.ok(pc.plans[0]!.days.length > 0);
+    j.set('privacy.off.gym', true);
+    assert.equal((await plansView(j)).phoneAvailable, false);
+    assert.equal((await plansView(j, true)).phoneAvailable, false);
+    j.close();
+    assert.equal(lookups, 0);
+  });
+
+  it('aborts a stalled plan fetch, keeps a working local plan and allows a fresh retry', async () => {
+    const j = journal();
+    plansSource.target = () => ({ url: 'https://x.convex.cloud', syncKey: 's'.repeat(32) });
+    plansSource.timeoutMs = 20;
+    let aborted = false;
+    plansSource.fetch = async (_url, { signal }) => new Promise((_resolve, reject) => {
+      const timer = setTimeout(() => reject(new Error('deadline missed')), 1000);
+      signal.addEventListener('abort', () => {
+        clearTimeout(timer);
+        aborted = true;
+        reject(signal.reason);
+      });
+    });
+    const v = await plansView(j);
+    assert.equal(aborted, true);
+    assert.equal(v.source, 'pc');
+    assert.match(v.error ?? '', /too long/);
+    assert.ok(v.plans[0]!.load.muscles.length > 0);
+    plansSource.fetch = async () => ({ ok: true, status: 200, json: async () => ({ status: 'success', value: [{ name: 'Recovered', days: [] }] }) });
+    assert.equal((await plansView(j)).source, 'phone');
+    j.close();
+  });
+
+  it('keeps the PC plan when the phone has no plans or sync is disabled during a request', async () => {
+    const j = journal();
+    plansSource.target = () => ({ url: 'https://x.convex.cloud', syncKey: 's'.repeat(32) });
+    plansSource.fetch = async () => ({ ok: true, status: 200, json: async () => ({ status: 'success', value: [] }) });
+    const empty = await plansView(j);
+    assert.equal(empty.source, 'pc');
+    assert.match(empty.error ?? '', /No plans/);
+    plansSource.fetch = async () => {
+      j.set('privacy.off.gym', true);
+      return { ok: true, status: 200, json: async () => ({ status: 'success', value: [{ name: 'Phone', days: [] }] }) };
+    };
+    const disabled = await plansView(j);
+    j.close();
+    assert.equal(disabled.source, 'pc');
+    assert.equal(disabled.phoneAvailable, false);
+  });
 });

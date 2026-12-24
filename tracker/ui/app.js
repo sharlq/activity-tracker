@@ -1,10 +1,15 @@
 // رقيب's window. Plain JavaScript, no build step: served as is by the tracker.
 // Every bit of data goes into the page as text through h(), never as HTML.
+import {
+  actionable, answeredToday, currentFocus, focusPattern, focusWindow, formDraft, gapDraft, gapKey, healthRoute, pastActivityPeriod, recentChoices, restLeft, sessionChange,
+  nextOpenGap, plannedGapChoice, setDraft, splitGap, tabDrafts, targetTaskLink, targetTaskSuggestion, tickStep, workoutFocus, workoutProgress, workoutRoute,
+} from './today.js';
 
 // ------------------------------------------------------------------ helpers
-
 const main = document.getElementById('main');
+main.addEventListener('input', (event) => { event.target.dataset.edited = ''; });
 const snackbar = document.getElementById('snackbar');
+const drafts = tabDrafts(() => sessionStorage, 'raqib.drafts');
 
 /** Phone entries take their category's colour, so a few minutes of social media stand out in the Phone lane. */
 const PHONE_CLASS = { 'social media': 'ph-social', video: 'ph-video', news: 'ph-news' };
@@ -68,7 +73,7 @@ async function api(path, { method = 'GET', body } = {}) {
     try {
       message = (await response.json()).error ?? message;
     } catch {}
-    throw new Error(message[0].toUpperCase() + message.slice(1));
+    throw Object.assign(new Error(message[0].toUpperCase() + message.slice(1)), { status: response.status });
   }
   return response.status === 204 ? null : response.json();
 }
@@ -76,6 +81,11 @@ async function api(path, { method = 'GET', body } = {}) {
 // Line icons from the Raqib design system: 24px grid, 1.75px stroke, currentColor.
 // Static markup written here, never data, so building them from a string is safe.
 const ICONS = {
+  down: '<path d="m6 9 6 6 6-6"/>',
+  pencil: '<path d="m4 16 12-12a2.8 2.8 0 0 1 4 4L8 20l-5 1zM14 6l4 4"/>',
+  trash: '<path d="M4 6h16M9 6V3h6v3M6 6l1 15h10l1-15M10 10v7m4-7v7"/>',
+  link: '<path d="M10 13a5 5 0 0 0 7.5.5l3-3a5 5 0 0 0-7-7l-1.8 1.8M14 11a5 5 0 0 0-7.5-.5l-3 3a5 5 0 0 0 7 7l1.8-1.8"/>',
+  search: '<circle cx="10" cy="10" r="6.5"/><path d="m15 15 6 6"/>',
   today: '<circle cx="12" cy="12" r="8.5"/><path d="M12 7.5V12l3 2"/>',
   morning: '<path d="M3.5 18.5h17M7 18.5a5 5 0 0 1 10 0M12 5.5V8M5.4 10.2l1.7 1.3M18.6 10.2l-1.7 1.3"/>',
   evening: '<path d="M19 14.6A7.6 7.6 0 1 1 9.4 5a6 6 0 0 0 9.6 9.6z"/>',
@@ -86,6 +96,7 @@ const ICONS = {
   left: '<path d="M14.5 6l-6 6 6 6"/>',
   right: '<path d="M9.5 6l6 6-6 6"/>',
   plus: '<path d="M12 5v14M5 12h14"/>',
+  pin: '<path d="M8 3h8m-7 0-1 8-3 3v1h14v-1l-3-3-1-8m-3 12v6"/>',
   minus: '<path d="M5 12h14"/>',
   check: '<path d="M5 12.5l4.5 4.5L19 7.5"/>',
   close: '<path d="M7 7l10 10M17 7L7 17"/>',
@@ -183,7 +194,9 @@ function setTopnav(key, base) {
   const isToday = key === today();
   nav.replaceChildren(...[
     h('a', { class: 'btn ghost icon sm', href: `${base}/${shiftDay(key, -1)}`, 'aria-label': 'Earlier day', title: 'Earlier day' }, icon('left')),
-    h('span', { class: 'd' }, longDate(key)),
+    h('time', { class: 'd', datetime: key, title: longDate(key) },
+      h('span', { class: 'date-full' }, longDate(key)),
+      h('span', { class: 'date-short' }, new Date(parseDay(key)).toLocaleDateString('en-GB', { month: 'short', day: 'numeric' }))),
     isToday
       ? h('span', { class: 'btn ghost icon sm', 'aria-disabled': 'true', style: { opacity: 0.35 } }, icon('right'))
       : h('a', { class: 'btn ghost icon sm', href: `${base}/${shiftDay(key, 1)}`, 'aria-label': 'Later day', title: 'Later day' }, icon('right')),
@@ -229,13 +242,14 @@ let tip;
 
 function showTip(event, info) {
   tip ??= document.body.appendChild(h('div', { class: 'tip', role: 'tooltip' }));
-  tip.replaceChildren(
+  // replaceChildren would print a skipped part as the word "null", so drop those first.
+  tip.replaceChildren(...[
     info.kind ? h('div', { class: 'tip-kind' }, info.swatch ?? null, info.kind) : null,
     h('strong', {}, info.heading),
     ...info.lines.filter(Boolean).map((line) => h('div', {}, line)),
     info.when ? h('div', { class: 'tip-when' }, h('span', {}, info.when[0]), h('b', {}, info.when[1])) : null,
     info.hint ? h('div', { class: 'tip-hint' }, info.hint) : null,
-  );
+  ].filter(Boolean));
   tip.classList.add('show');
   moveTip(event);
 }
@@ -265,12 +279,62 @@ if (touchOnly) {
   window.addEventListener('scroll', () => tipFor && hideTip(), { passive: true });
 }
 
-function tickStep(spanMs) {
-  const steps = [5, 10, 15, 30, 60, 120, 180, 240].map((m) => m * 60000);
-  return steps.find((s) => spanMs / s <= 9) ?? steps.at(-1);
+// Use the same times and descriptions as the chart. Render a page at a time:
+// a busy day may have thousands of short windows.
+function activityList(day, items, activate) {
+  const rows = items.slice().sort((a, b) => a.start - b.start || a.end - b.end);
+  const size = 20;
+  let page = 0;
+  const list = h('ol', { class: 'activity-rows' });
+  const summary = h('summary', {}, 'Activity list · ' + rows.length);
+  const previous = h('button', { class: 'btn sm', onclick: () => move(-1) }, 'Previous');
+  const next = h('button', { class: 'btn sm', onclick: () => move(1) }, 'Next');
+  const count = h('span', { class: 'hint', role: 'status' });
+  const gaps = h('input', { type: 'checkbox', onchange: () => { page = 0; draw(); } });
+  const panel = h('details', { class: 'activity-list', 'data-date': day.date },
+    summary,
+    h('div', { class: 'row' }, day.gaps.length ? h('label', {}, gaps, ' Gaps only') : null, count),
+    list, h('div', { class: 'row' }, previous, next));
+  function move(delta) {
+    page += delta;
+    draw();
+    list.querySelector('button')?.focus();
+  }
+  function draw() {
+    const all = gaps.checked ? rows.filter((item) => item.gap) : rows;
+    const first = page * size;
+    list.start = first + 1;
+    previous.hidden = next.hidden = all.length <= size;
+    previous.disabled = page === 0;
+    next.disabled = first + size >= all.length;
+    count.textContent = all.length ? `${first + 1}–${Math.min(first + size, all.length)} of ${all.length}` : 'No activity yet';
+    list.replaceChildren(...all.slice(first, first + size).map((item) => {
+      const { heading, kind, lines, when } = item.info;
+      const action = item.gap ? 'Log gap' : 'Zoom in';
+      const button = h('button', { class: 'btn sm', 'aria-label': [action, heading, ...when].join(' · '),
+        onclick: () => activate(item, button, gaps.checked) }, action);
+      return h('li', {},
+        h('div', { class: 'num' }, when[0], h('div', { class: 'hint' }, when[1])),
+        h('div', {}, h('strong', { dir: 'auto' }, heading), h('div', { class: 'hint' }, [kind, ...lines].filter(Boolean).join(' · '))),
+        button);
+    }));
+  }
+  panel.addEventListener('toggle', () => { if (panel.open && !list.childElementCount) draw(); });
+  panel.returnToTime = (time, gapsOnly) => {
+    for (let p = panel; p; p = p.parentElement) if (p.tagName === 'DETAILS') p.open = true;
+    gaps.checked = gapsOnly && !!day.gaps.length;
+    const all = gaps.checked ? rows.filter((item) => item.gap) : rows;
+    let index = all.findIndex((item) => item.start === time && item.lane === 'you');
+    if (index < 0) index = all.findIndex((item) => item.start >= time);
+    if (index < 0) index = Math.max(0, all.length - 1);
+    page = Math.floor(index / size);
+    draw();
+    (list.children[index % size]?.querySelector('button') ?? summary).focus();
+  };
+  return panel;
 }
 
-function timelineCard(day) {
+function timelineCard(day, revealGap) {
   const full = { from: day.from, to: day.to };
   const view = zoomByDay.get(day.date) ?? { ...full };
   const { report } = day;
@@ -337,9 +401,40 @@ function timelineCard(day) {
     setView(view.from + shift, view.to + shift);
   };
 
+  function activate(item, source, gapsOnly) {
+    hideTip();
+    if (!item.gap) {
+      const pad = Math.max((item.end - item.start) * 0.25, 5 * 60000);
+      setView(item.start - pad, item.end + pad);
+      if (source) {
+        lanesBox.tabIndex = -1;
+        lanesBox.setAttribute('aria-label', 'Zoomed to ' + item.info.when.join(' · '));
+        lanesBox.focus();
+        lanesBox.onkeydown = (e) => { if (e.key === 'Escape') source.focus(); };
+      }
+      return;
+    }
+    revealGap?.(item.gap);
+    const target = main.querySelector(`[data-gap="${item.start}"]`);
+    if (!target) return;
+    const section = target.closest('.daily-fold');
+    if (section) section.open = true;
+    target.resumeGap();
+    if (source) {
+      target.querySelector('.return-to-list')?.remove();
+      target.append(h('button', { class: 'btn sm return-to-list', onclick: () => source.focus() }, 'Back to activity list'));
+      target.onkeydown = (e) => { if (e.key === 'Escape') source.focus(); };
+      target.afterLog = () => main.querySelector(`.activity-list[data-date="${day.date}"]`)?.returnToTime(item.start, gapsOnly);
+    }
+    target.scrollIntoView({ behavior: source ? 'instant' : 'smooth', block: 'center' });
+    target.querySelector('input[type=text]')?.focus({ preventScroll: true });
+    target.classList.add('flash');
+    setTimeout(() => target.classList.remove('flash'), 1200);
+  }
+
   function draw() {
     const total = view.to - view.from;
-    const width = lanesBox.clientWidth || 800;
+    const width = axis.clientWidth || 800;
     const pos = (start, end) => ({ left: `${((Math.max(start, view.from) - view.from) / total) * 100}%`, width: `${((Math.min(end, view.to) - Math.max(start, view.from)) / total) * 100}%` });
     const lane = (key) =>
       items
@@ -361,17 +456,7 @@ function timelineCard(day) {
                   tipFor = item;
                   return;
                 }
-                hideTip();
-                if (item.gap) {
-                  const target = document.querySelector(`[data-gap="${item.gap.start}"]`);
-                  target?.scrollIntoView({ behavior: 'smooth', block: 'center' });
-                  target?.querySelector('input[type=text]')?.focus({ preventScroll: true });
-                  target?.classList.add('flash');
-                  setTimeout(() => target?.classList.remove('flash'), 1200);
-                } else {
-                  const padMs = Math.max((item.end - item.start) * 0.25, 5 * 60000);
-                  setView(item.start - padMs, item.end + padMs);
-                }
+                activate(item);
               },
             },
             item.label && px > 56 ? h('span', { class: 'bar-label' }, item.label) : null,
@@ -387,7 +472,7 @@ function timelineCard(day) {
       ...(day.job
         ? [h('span', { class: 'lane-name' }, 'Job'), h('div', { class: 'lane job-lane' },
             job ? h('div', { class: 'job-strip', style: pos(job.start, job.end), onmouseenter: (e) => showTip(e, jobInfo), onmousemove: moveTip, onmouseleave: hideTip },
-              ((Math.min(job.end, view.to) - Math.max(job.start, view.from)) / total) * width > 90 ? h('span', {}, `Job · ${span(job.start, job.end)}`) : null) : null,
+              ((Math.min(job.end, view.to) - Math.max(job.start, view.from)) / total) * width > 110 ? h('span', {}, `Job · ${span(job.start, job.end)}`) : null) : null,
             now?.cloneNode())]
         : []),
       ...(day.plan.length ? [h('span', { class: 'lane-name' }, 'Plan'), h('div', { class: 'lane plan-lane' }, band(), lane('plan'), now?.cloneNode())] : []),
@@ -398,7 +483,7 @@ function timelineCard(day) {
       selection,
     );
 
-    const step = tickStep(total);
+    const step = tickStep(total, width);
     const ticks = [];
     const first = new Date(view.from);
     first.setMinutes(0, 0, 0);
@@ -485,6 +570,8 @@ function timelineCard(day) {
   );
 
   const used = [...new Set(report.timeline.map((b) => b.category))];
+  const events = items.slice();
+  if (day.job) events.push({ ...day.job, lane: 'job', info: { heading: 'Job hours', kind: 'Job', lines: ['Change in Settings'], when: when(day.job.start, day.job.end) } });
   const body = card(
     'Your day',
     null,
@@ -501,6 +588,7 @@ function timelineCard(day) {
       day.job ? h('span', {}, h('i', { class: 'dot dot-job' }), 'Job hours') : null,
       day.plan.length ? h('span', {}, h('i', { class: 'dot dot-plan' }), 'Planned') : null,
     ),
+    activityList(day, events, activate),
   );
   draw();
   resize.observe(lanesBox);
@@ -641,14 +729,482 @@ function categoriesCard(day) {
   );
 }
 
-function tasksCard(dayKeyValue, tasks, refresh, { title = 'Tasks', note, allowAdd = true, extra, empty } = {}) {
+let taskNotes = false;
+let taskTargets = false;
+let goalTasks = false;
+let eveningCarry = false;
+let captureCategories = [];
+const captureKinds = ['task', 'idea', 'note', 'activity'];
+
+function pastActivityFields(field, draftId) {
+  const label = h('input', { type: 'text', required: true, maxlength: 200, dir: 'auto', placeholder: 'e.g. Walk to the shop' });
+  const category = h('select', {}, h('option', { value: '' }, 'No category'),
+    captureCategories.map((c) => h('option', { value: c }, cap(c))));
+  const date = h('input', { type: 'date', required: true, max: today() });
+  const from = h('input', { type: 'time', required: true });
+  const until = h('input', { type: 'time', required: true });
+  const preview = h('p', { class: 'hint', role: 'status' });
+  const range = () => pastActivityPeriod(date.value, from.value, until.value, Date.now());
+  const update = () => {
+    const result = range();
+    preview.textContent = result.error || duration(result.end - result.start) + (result.overnight ? ' · Ends ' + shortDay(dayKey(result.end)) : '') + ' · Saves to the time log';
+    preview.classList.toggle('capture-error', !!result.error);
+  };
+  const recent = (minutes) => {
+    const end = Date.now();
+    const start = end - minutes * 60000;
+    date.value = dayKey(start);
+    from.value = clock(start);
+    until.value = clock(end);
+  };
+  recent(15);
+  const draft = formDraft(drafts, draftId, { label, category, date, from, until });
+  for (const control of [date, from, until]) control.addEventListener('input', update);
+  update();
+  const shortcuts = h('div', { class: 'row recent-time' }, [15, 30, 60].map((n) =>
+    h('button', { type: 'button', class: 'btn sm', onclick: () => {
+      recent(n);
+      draft.remember();
+      update();
+    } }, `Last ${n} min`)));
+  return {
+    focus: label,
+    fields: [field('Activity', label), field('Category (optional)', category), shortcuts, field('Start date', date),
+      h('div', { class: 'capture-times' }, field('From', from), field('Until', until)), preview],
+    save() {
+      const { error, start, end } = range();
+      if (error) throw new Error(error);
+      if (!label.value.trim()) throw new Error('Enter an activity first.');
+      return api('/entries/past', { method: 'POST', body: { start, end, label: label.value.trim(), category: category.value || null } });
+    },
+  };
+}
+
+function targetPicker(selected) {
+  const select = h('select', { 'aria-label': 'Project target (optional)', 'aria-describedby': 'task-target-hint' },
+    h('option', { value: '' }, 'No project target'));
+  const hint = h('small', { class: 'hint', id: 'task-target-hint', role: 'status' }, 'Loading open targets…');
+  if (selected) {
+    select.append(h('option', { value: selected }, 'Current target'));
+    select.value = String(selected);
+  }
+  const field = h('label', { class: 'field target-picker' }, h('span', {}, 'Project target (optional)'), select, hint);
+  api('/tasks/targets').then((options) => {
+    const current = select.value;
+    select.replaceChildren(h('option', { value: '' }, 'No project target'));
+    for (const s of options) select.append(h('option', { value: s.id }, s.title + ' · ' + s.project));
+    if (current && !options.some((s) => s.id === Number(current))) {
+      select.append(h('option', { value: current }, 'Target unavailable'));
+    }
+    select.value = current;
+    const describe = () => {
+      const s = options.find((item) => item.id === Number(select.value));
+      if (s) {
+        hint.replaceChildren(h('bdi', {}, s.project), ' · ', h('bdi', {}, s.title), h('br'),
+          s.total === null ? 'Checkbox' : amountText(s.total - s.done, s.unit) + ' remaining', ' · Confirm when you finish.');
+      } else {
+        hint.textContent = select.value ? 'Choose another target or remove the link.' : !options.length ? 'No open targets in active projects.' : '';
+      }
+    };
+    select.addEventListener('change', describe);
+    describe();
+  }).catch((error) => {
+    if (error instanceof SignedOut) return handle(error);
+    hint.textContent = 'Could not load project targets. Reopen to retry.';
+  });
+  return { field, value: () => Number(select.value) || null };
+}
+
+// Native modal keeps the page and any unsaved editors underneath it intact.
+function taskDialog(task = null, targetDay = null) {
+  if (document.querySelector('dialog[open]')) return;
+  const key = today();
+  const tomorrow = shiftDay(key, 1);
+  const universal = !task && !targetDay && captureCategories.length > 0;
+  const taskDraftId = targetDay ? 'first-step:' + targetDay : 'quick-task';
+  const draft = task ? null : drafts.get(taskDraftId);
+  const picker = !task && taskTargets ? targetPicker(draft?.subtaskId) : null;
+  const text = h('input', { type: 'text', dir: 'auto', required: true, maxlength: 300, value: draft?.text ?? '', placeholder: 'What do you need to do?' });
+  const note = h('input', { type: 'text', dir: 'auto', maxlength: 240, value: task?.resumeNote ?? draft?.note ?? '', placeholder: 'e.g. Start at page 42' });
+  const when = h('select', {},
+    h('option', { value: key }, 'Today · ' + shortDay(key)),
+    h('option', { value: tomorrow }, 'Tomorrow · ' + shortDay(tomorrow)));
+  when.value = (draft?.day ?? targetDay) === tomorrow ? tomorrow : key;
+  let mode = 'task';
+  let draftId = taskDraftId;
+  let save;
+  const field = (caption, control) => h('label', { class: 'field' }, h('span', {}, caption), control);
+  const error = h('div', { class: 'capture-error', role: 'alert' });
+  const submit = h('button', { class: 'btn primary', type: 'submit' }, icon('check'), task ? 'Save note' : 'Add task');
+  const dismiss = h('button', { type: 'button', class: 'btn ghost', onclick: () => {
+    if (!task) drafts.write(draftId, null);
+    if (universal) drafts.write('quick-mode', null);
+    dialog.close();
+  } }, task ? 'Cancel' : 'Discard');
+  const panel = h('div', { class: 'capture-fields' });
+  const tabs = h('div', { class: 'seg capture-modes', role: 'group', 'aria-label': 'Quick add type' },
+    captureKinds.map((kind) => h('button', { type: 'button', onclick: () => choose(kind) }, cap(kind))));
+  const form = h('form', {},
+    h('header', {}, h('h2', { id: 'capture-title' }, task ? 'Resume here' : 'Quick add'),
+      h('button', { class: 'icon-btn edit', type: 'button', 'aria-label': 'Close', onclick: () => dialog.close() }, icon('close'))),
+    universal ? tabs : null, panel,
+    error,
+    h('div', { class: 'capture-actions' },
+      task?.resumeNote ? h('button', { class: 'btn ghost danger', type: 'button', onclick: () => {
+        note.value = '';
+        form.requestSubmit();
+      } }, 'Remove note') : null,
+      dismiss, submit));
+  const dialog = h('dialog', { class: 'task-dialog', 'aria-labelledby': 'capture-title' }, form);
+  function choose(kind) {
+    mode = kind;
+    draftId = mode === 'task' ? taskDraftId : 'quick-' + mode;
+    if (universal) drafts.write('quick-mode', mode);
+    [...tabs.children].forEach((button, i) => {
+      button.classList.toggle('on', captureKinds[i] === mode);
+      button.setAttribute('aria-pressed', String(captureKinds[i] === mode));
+    });
+    error.textContent = '';
+    panel.oninput = null;
+    let focus;
+    if (mode === 'task') {
+      panel.replaceChildren(task ? h('p', { dir: 'auto' }, task.text) : field('Task', text));
+      if (taskNotes) panel.append(field(task ? 'Where should you pick up?' : 'First step (optional)', note));
+      if (!task) {
+        panel.append(field('Add to', when));
+        if (picker) panel.append(picker.field);
+        panel.oninput = () => drafts.write(taskDraftId, text.value || note.value || picker?.value()
+          ? { text: text.value, note: note.value, day: when.value, subtaskId: picker?.value() } : null);
+      }
+      focus = task ? note : text;
+      save = () => {
+        if (!task && !text.value.trim()) throw new Error('Enter a task first.');
+        const body = task ? {} : { day: when.value, text: text.value.trim() };
+        if (picker) body.subtaskId = picker.value();
+        if (taskNotes) body.resumeNote = note.value.trim() || null;
+        return api(task ? '/tasks/' + task.id : '/tasks', { method: task ? 'PATCH' : 'POST', body });
+      };
+    } else if (mode === 'activity') {
+      const activity = pastActivityFields(field, draftId);
+      panel.replaceChildren(...activity.fields);
+      focus = activity.focus;
+      save = activity.save;
+    } else {
+      const draft = drafts.get(draftId);
+      const area = h('textarea', { dir: 'auto', required: true, rows: 5, maxlength: 2000,
+        placeholder: mode === 'idea' ? 'What would you like to try?' : 'What do you want to remember?', value: draft?.text ?? '' });
+      panel.replaceChildren(field(cap(mode), area), h('p', { class: 'hint' }, 'Saved in Today’s notes and available for Evening review.'));
+      panel.oninput = () => drafts.write(draftId, area.value ? { text: area.value } : null);
+      focus = area;
+      save = () => {
+        if (!area.value.trim()) throw new Error('Enter some text first.');
+        const requestId = drafts.get(draftId)?.requestId ?? Array.from(crypto.getRandomValues(new Uint8Array(16)), (b) => b.toString(16).padStart(2, '0')).join('');
+        drafts.write(draftId, { text: area.value, requestId });
+        return api('/quick-notes', { method: 'POST', body: { kind: mode, text: area.value.trim(), requestId } });
+      };
+    }
+    submit.replaceChildren(icon('check'), task ? 'Save note' : mode === 'task' ? 'Add task' : mode === 'activity' ? 'Log activity' : 'Save ' + mode);
+    focus.focus();
+  }
+  dialog.onclose = () => dialog.remove();
+  dialog.oncancel = (e) => { if (submit.disabled) e.preventDefault(); };
+  form.onsubmit = async (event) => {
+    event.preventDefault();
+    if (submit.disabled) return;
+    for (const control of form.elements) control.disabled = true;
+    let saved;
+    try {
+      saved = await save();
+    } catch (err) {
+      if (err instanceof SignedOut) {
+        dialog.close();
+        return handle(err);
+      }
+      error.textContent = err.message;
+      for (const control of form.elements) control.disabled = false;
+      return;
+    }
+    if (!task) drafts.write(draftId, null);
+    if (universal) drafts.write('quick-mode', null);
+    dialog.close();
+    if (mode === 'activity') {
+      say(saved.created === null ? 'Already in your time log' : 'Activity logged · ' + span(saved.start, saved.end));
+      await activitySaved(saved);
+      return;
+    }
+    if (mode !== 'task') {
+      main.querySelector('[data-quick-day="' + saved.day + '"]')?.addNote(saved);
+      say(cap(mode) + ' saved in Today’s notes');
+      return;
+    }
+    say(task ? (saved.resumeNote ? 'Resume note saved' : 'Resume note removed') : 'Task added for ' + longDate(saved.day));
+    taskSaved(saved);
+  };
+  document.body.append(dialog);
+  dialog.showModal();
+  const last = drafts.get('quick-mode');
+  choose(universal && captureKinds.includes(last) ? last : 'task');
+}
+
+function quickNotesCard(day, evening = false) {
+  const items = [...(day.quickNotes ?? [])];
+  const list = h('ul', { class: 'list quick-notes' });
+  const count = h('p');
+  const toggle = h('button', { type: 'button', class: 'btn sm soft' });
+  const section = h('section', { class: 'card quick-notes-card', 'data-quick-day': day.date },
+    h('header', {}, h('h2', {}, 'Ideas and notes'), count), list, evening ? toggle : null);
+  let showReviewed = !evening;
+  const draw = () => {
+    section.hidden = !items.length;
+    const pending = items.filter((item) => !item.reviewed).length;
+    count.textContent = pending ? pending + ' to review' : 'All reviewed';
+    toggle.hidden = items.length === pending;
+    toggle.textContent = showReviewed ? 'Hide reviewed' : `Show reviewed (${items.length - pending})`;
+    toggle.setAttribute('aria-expanded', String(showReviewed));
+    list.replaceChildren(...items.filter((item) => showReviewed || !item.reviewed).map((item) => {
+      const change = oneAtATime(async (remove) => {
+        if (remove && !confirm(`Delete this ${item.kind}? This cannot be undone.`)) return;
+        try {
+          await api('/quick-notes/' + item.id, remove ? { method: 'DELETE' } : { method: 'PATCH', body: { reviewed: !item.reviewed } });
+          if (remove) items.splice(items.indexOf(item), 1);
+          else item.reviewed = !item.reviewed;
+          draw();
+          say(remove ? 'Deleted' : item.reviewed ? 'Reviewed' : 'Ready to review');
+        } catch (error) { handle(error); }
+      });
+      return h('li', { 'data-source': 'quick-' + item.id },
+        h('div', { class: 'grow' },
+          h('small', {}, cap(item.kind), ' · ', item.day === day.date ? clock(item.created) : shortDay(item.day), item.reviewed ? ' · Reviewed' : ''),
+          h('p', { dir: 'auto' }, item.text)),
+        h('button', { class: 'btn sm', onclick: () => change(false) }, item.reviewed ? 'Reopen' : 'Mark reviewed'),
+        h('button', { class: 'icon-btn', 'aria-label': 'Delete ' + item.kind, onclick: () => change(true) }, icon('close')));
+    }));
+  };
+  toggle.onclick = () => { showReviewed = !showReviewed; draw(); };
+  section.addNote = (item) => {
+    if (!items.some((n) => n.id === item.id)) items.unshift(item);
+    draw();
+  };
+  draw();
+  return section;
+}
+
+const quickAdd = h('button', {
+  type: 'button', class: 'btn soft quick-add', title: 'Quick add (Alt+Q)', 'aria-label': 'Quick add',
+  'aria-keyshortcuts': 'Alt+Q', hidden: true, onclick: () => taskDialog(),
+}, icon('plus'), h('span', {}, 'Quick add'));
+let noteJump;
+const searchNotes = h('button', { type: 'button', hidden: true, class: 'btn ghost quick-add', title: 'Search notes', 'aria-label': 'Search notes', onclick: noteSearch }, icon('search'));
+document.querySelector('.topbar .spacer').after(searchNotes, quickAdd);
+
+function noteSearch() {
+  const query = h('input', { type: 'search', autofocus: true, autocomplete: 'off', required: true, maxlength: 120, placeholder: 'Keyword or phrase', 'aria-label': 'Search notes' });
+  const from = h('input', { type: 'date' });
+  const to = h('input', { type: 'date' });
+  const results = h('div', { class: 'note-hits' });
+  const status = h('p', { class: 'hint', role: 'status' }, 'Search ideas, notes, check-ins, projects and What I learned on this PC.');
+  const labels = { idea: 'Idea', note: 'Note', learned: 'What I learned', morning: 'Morning note', evening: 'Evening note' };
+  let ticket = 0;
+  const open = (hit) => {
+    const hash = hit.projectId ? '#projects/' + hit.projectId : '#today/' + hit.day;
+    if (hit.projectId) projectTabs.set(hit.projectId, 'history');
+    noteJump = { hash, date: hit.day, kind: hit.quickId ? 'quick-' + hit.quickId : hit.kind };
+    dialog.close();
+    if (location.hash === hash) render();
+    else location.hash = hash;
+  };
+  async function search(offset) {
+    const turn = ++ticket;
+    const term = query.value.trim();
+    results.replaceChildren();
+    if (!term) { status.textContent = 'Enter a keyword or phrase.'; return; }
+    status.textContent = 'Searching…';
+    try {
+      const { items, more } = await api('/notes/search', { method: 'POST', body: { query: term, from: from.value, to: to.value, offset } });
+      if (turn !== ticket) return;
+      status.textContent = items.length ? `Results ${offset + 1}–${offset + items.length} · newest first` : 'No matching notes. Try a shorter phrase or a wider date range.';
+      for (const hit of items) {
+        const at = hit.note.toLowerCase().indexOf(term.toLowerCase());
+        const left = Math.max(0, at - 42);
+        const right = at + term.length + 70;
+        results.append(h('button', { type: 'button', onclick: () => open(hit) },
+          h('strong', { dir: 'auto' }, hit.name || labels[hit.kind]), h('small', {}, longDate(hit.day)),
+          h('span', { dir: 'auto' }, left ? '…' : '', hit.note.slice(left, at), h('mark', {}, hit.note.slice(at, at + term.length)),
+            hit.note.slice(at + term.length, right), right < hit.note.length ? '…' : '')));
+      }
+      if (offset || more) results.append(h('div', { class: 'row' },
+        offset ? h('button', { type: 'button', class: 'btn sm', onclick: () => search(offset - 15) }, 'Previous') : null,
+        more ? h('button', { type: 'button', class: 'btn sm', onclick: () => search(offset + 15) }, 'Next') : null));
+      results.scrollTop = 0;
+    } catch (e) { if (e instanceof SignedOut) handle(e); else if (turn === ticket) status.textContent = e.message; }
+  }
+  const dialog = h('dialog', { class: 'task-dialog', 'aria-label': 'Search notes' },
+    h('form', { onsubmit: (e) => { e.preventDefault(); search(0); }, oninput: () => { ticket++; results.replaceChildren(); status.textContent = ''; } },
+      h('header', {}, h('h2', {}, 'Search notes'), h('button', { type: 'button', class: 'icon-btn', 'aria-label': 'Close', onclick: () => dialog.close() }, '×')),
+      query, h('div', { class: 'row note-dates' }, h('label', { class: 'field' }, 'From', from), h('label', { class: 'field' }, 'Through', to)),
+      h('button', { class: 'btn primary', type: 'submit' }, 'Search'), status, results));
+  dialog.onclose = () => { ticket++; dialog.remove(); };
+  document.body.append(dialog);
+  dialog.showModal();
+}
+window.addEventListener('keydown', (event) => {
+  if (!quickAdd.hidden && event.altKey && !event.ctrlKey && !event.metaKey && !event.shiftKey &&
+      event.key.toLowerCase() === 'q' && !event.isComposing && !event.repeat) {
+    event.preventDefault();
+    taskDialog();
+  }
+});
+
+function taskSaved(saved) {
+  main.querySelector('[data-task-day="' + saved.day + '"]')?.taskSaved(saved);
+  for (const control of main.querySelectorAll('.target-task')) control.taskChanged(saved);
+  main.querySelector('.morning-priority')?.refreshPriority();
+}
+
+function taskTargetDialog(caption, title, fields, actions, save) {
+  const error = h('p', { class: 'capture-error', role: 'alert' });
+  const form = h('form', {},
+    h('header', {}, h('h2', { id: 'target-title' }, title),
+      h('button', { class: 'icon-btn edit', type: 'button', 'aria-label': 'Cancel', onclick: () => dialog.close() }, icon('close'))),
+    caption ? h('p', { dir: 'auto' }, caption) : null, fields, error, h('div', { class: 'capture-actions' }, actions));
+  const dialog = h('dialog', { class: 'task-dialog', 'aria-labelledby': 'target-title' }, form);
+  let saved;
+  let busy = false;
+  dialog.oncancel = (e) => { if (busy) e.preventDefault(); };
+  form.onsubmit = async (e) => {
+    e.preventDefault();
+    if (busy) return;
+    busy = true;
+    for (const control of form.elements) control.disabled = true;
+    try {
+      saved = await save(e.submitter);
+      dialog.close();
+    } catch (err) {
+      if (err instanceof SignedOut) {
+        dialog.close();
+        return handle(err);
+      }
+      error.textContent = err.message;
+      busy = false;
+      for (const control of form.elements) control.disabled = false;
+    }
+  };
+  document.body.append(dialog);
+  return new Promise((resolve) => {
+    dialog.onclose = () => { dialog.remove(); resolve(saved); };
+    dialog.showModal();
+  });
+}
+
+function taskLinkButton(task) {
+  if (!taskTargets || task.doneAt !== null || task.forwarded || task.target?.amount) return null;
+  const title = task.target ? 'Change project target' : 'Link project target';
+  return h('button', { class: 'icon-btn edit task-link', title, 'aria-label': title + ': ' + task.text,
+    onclick: async () => {
+      const picker = targetPicker(task.target?.subtaskId);
+      const saved = await taskTargetDialog(task.text, title, picker.field,
+        h('button', { class: 'btn primary', type: 'submit' }, icon('check'), 'Save link'),
+        () => api('/tasks/' + task.id + '/target', { method: 'PUT', body: {
+          linkId: task.target?.linkId ?? null, subtaskId: picker.value(),
+        } }));
+      if (!saved) return;
+      taskSaved(saved);
+      say(saved.target ? 'Linked to ' + saved.target.project : 'No project linked');
+    },
+  }, icon('link'));
+}
+
+function countTaskDialog(task) {
+  const t = task.target;
+  const check = t.total === null;
+  const limit = Math.min(1_000_000, (t.total ?? 1) - t.done);
+  const available = t.status === 'active' && limit > 0;
+  const due = t.todayTarget === null ? 0 : t.todayTarget - t.doneToday;
+  const input = h('input', { type: 'number', min: 1, max: limit, step: 1, required: true,
+    inputmode: 'numeric', placeholder: 'Enter amount', value: due > 0 ? Math.min(limit, due) : '' });
+  const preview = h('p', { class: 'hint', role: 'status' });
+  const update = () => {
+    const n = Number(input.value);
+    preview.textContent = Number.isInteger(n) && n > 0 && n <= limit
+      ? `After saving · ${t.doneToday + n} on ${shortDay(task.day)} · ${t.done + n} of ${amountText(t.total, t.unit)} total`
+      : 'Up to ' + amountText(limit, t.unit) + ' remaining.';
+  };
+  input.oninput = update;
+  update();
+  const count = h('button', { class: 'btn primary', type: 'submit' }, icon('check'), check ? 'Finish both' : 'Count progress');
+  const only = h('button', { class: 'btn', type: 'submit', formnovalidate: true }, 'Finish task only');
+  input.onkeydown = (event) => {
+    if (event.key === 'Enter') {
+      event.preventDefault();
+      count.form.requestSubmit(count);
+    }
+  };
+  const fields = [
+    h('div', { class: 'target-detail' }, h('small', { dir: 'auto' }, t.project), h('strong', { dir: 'auto' }, t.title),
+      h('span', {}, shortDay(task.day), !check ? ' · ' + amountText(t.doneToday, t.unit) + ' recorded' : '',
+        !check && t.todayTarget !== null ? ' · Goal ' + t.todayTarget : '')),
+    !available ? h('p', {}, t.status !== 'active' ? 'This project is no longer active.' : 'This target is already complete.')
+      : check ? h('p', {}, 'Also mark the linked project item done?')
+        : [h('label', { class: 'field' }, h('span', {}, t.unit ? 'Add progress (' + t.unit + ')' : 'Add progress'), input), preview],
+  ];
+  return taskTargetDialog(task.text, 'Finish task', fields, [only, available ? count : null], (button) =>
+    api('/tasks/' + task.id + '/complete', { method: 'POST', body: {
+      linkId: t.linkId, amount: button === count ? (check ? 1 : Number(input.value)) : 0,
+      done: t.done, doneToday: t.doneToday, total: t.total, unit: t.unit,
+    } }));
+}
+
+async function setTaskDone(task, done, refresh) {
+  if (done && task.target?.amount === null) {
+    // Evening can update progress in place. Show the latest values before asking.
+    const current = await api('/tasks/' + task.id);
+    if (current.doneAt !== null || current.target?.linkId !== task.target.linkId || current.target.amount !== null) {
+      await refresh();
+      say('This task changed. Check the updated list.');
+      return false;
+    }
+    const saved = await countTaskDialog(current);
+    if (!saved) return false;
+    say(saved.target.amount ? 'Task done · Progress counted for ' + saved.target.project : 'Task done · Project unchanged');
+  } else {
+    await api('/tasks/' + task.id, { method: 'PATCH', body: { done } });
+    if (task.target?.amount) say('Project progress kept · Edit it in Projects');
+  }
+  if (done && isPriority(task)) savePriority(null);
+  await refresh();
+  return true;
+}
+
+function taskLabel(task) {
+  const origin = task.original;
+  const t = task.target;
+  return h('span', { class: 'grow text', dir: 'auto' }, h('span', { class: 'task-title' }, task.text),
+    t ? h('small', { class: 'resume-line target-line' },
+      h('a', { href: '#projects/' + t.projectId, dir: 'auto' }, t.project + ' · ' + t.title),
+      t.amount ? ' · ' + (t.total === null ? 'Checked off' : 'Counted ' + amountText(t.amount, t.countedUnit)) + ' on ' + shortDay(t.countedDay)
+        : t.amount === 0 ? ' · Task only' : '') : null,
+    task.resumeNote && task.doneAt === null ? h('small', { class: 'resume-line', dir: 'auto' }, task.resumeNote) : null,
+    origin ? h('small', { class: 'resume-line' }, h('a', { href: '#today/' + origin.day, onclick: () => {
+      noteJump = { hash: '#today/' + origin.day, kind: 'task-' + origin.id };
+    } }, 'From ' + shortDay(origin.day)), task.moves > 1 ? ' · carried ' + task.moves + ' times' : '') : null,
+    task.forwarded ? h('small', { class: 'resume-line' }, 'Scheduled for ', h('a', { href: '#today/' + task.forwarded }, shortDay(task.forwarded))) : null);
+}
+
+function tasksCard(dayKeyValue, tasks, refresh, options = {}) {
+  const { title = 'Tasks', note, allowAdd = true, extra, empty } = options;
   const input = h('input', { type: 'text', dir: 'auto', placeholder: 'Add a task and press Enter', 'aria-label': 'New task' });
+  const draftId = 'task:' + dayKeyValue;
+  input.value = drafts.get(draftId) ?? '';
+  input.addEventListener('input', () => drafts.write(draftId, input.value));
   const add = oneAtATime(async () => {
     const text = input.value.trim();
     if (!text) return;
     try {
       await api('/tasks', { method: 'POST', body: { day: dayKeyValue, text } });
-      input.value = '';
+      if (input.value.trim() === text) {
+        input.value = '';
+        drafts.write(draftId, null);
+      }
       await refresh(true);
     } catch (error) {
       handle(error);
@@ -656,7 +1212,7 @@ function tasksCard(dayKeyValue, tasks, refresh, { title = 'Tasks', note, allowAd
   });
   input.addEventListener('keydown', (e) => e.key === 'Enter' && add());
   const done = tasks.filter((t) => t.doneAt !== null).length;
-  return card(
+  const section = card(
     title,
     note ?? (tasks.length ? `${done} of ${tasks.length} done` : null),
     tasks.length
@@ -666,30 +1222,34 @@ function tasksCard(dayKeyValue, tasks, refresh, { title = 'Tasks', note, allowAd
           tasks.map((task) =>
             h(
               'li',
-              { class: `task${task.doneAt !== null ? ' done' : ''}` },
-              h('input', {
+              { class: `task${task.doneAt !== null ? ' done' : task.forwarded ? ' moved' : ''}`, 'data-source': 'task-' + task.id },
+              task.forwarded ? icon('plan') : h('input', {
                 type: 'checkbox',
                 checked: task.doneAt !== null,
                 'aria-label': `Done: ${task.text}`,
                 onchange: async (e) => {
+                  const box = e.target;
+                  box.disabled = true;
                   try {
-                    await api(`/tasks/${task.id}`, { method: 'PATCH', body: { done: e.target.checked } });
-                    await refresh();
+                    if (!await setTaskDone(task, box.checked, refresh)) box.checked = task.doneAt !== null;
                   } catch (error) {
+                    box.checked = task.doneAt !== null;
                     handle(error);
-                  }
+                  } finally { box.disabled = false; }
                 },
               }),
-              h('span', { class: 'grow text', dir: 'auto' }, task.text),
+              taskLabel(task),
               task.doneAt !== null ? h('span', { class: 'time' }, `done ${clock(task.doneAt)}`) : null,
+              taskLinkButton(task),
               extra?.(task),
-              h('button', {
+              task.forwarded ? null : h('button', {
                 class: 'icon-btn',
                 title: 'Delete task',
                 'aria-label': `Delete ${task.text}`,
                 onclick: async () => {
                   try {
                     await api(`/tasks/${task.id}`, { method: 'DELETE' });
+                    if (isPriority(task)) savePriority(null);
                     await refresh();
                   } catch (error) {
                     handle(error);
@@ -702,10 +1262,95 @@ function tasksCard(dayKeyValue, tasks, refresh, { title = 'Tasks', note, allowAd
       : h('p', { class: 'empty' }, empty ?? (allowAdd ? 'No tasks yet.' : 'No tasks were set for this day.')),
     allowAdd ? h('div', { class: 'add-row' }, input, h('button', { class: 'btn primary', onclick: add }, 'Add')) : null,
   );
+  section.dataset.taskDay = dayKeyValue;
+  for (const [cls, caption] of [['moved', 'Rescheduled'], ['done', 'Completed']]) {
+    if (cls === 'done' && !options.groupDone) continue;
+    const rows = [...section.querySelectorAll('li.task.' + cls)];
+    if (rows.length) section.append(h('details', { class: 'today-finished' },
+      h('summary', {}, caption + ' (' + rows.length + ')'), h('ul', { class: 'list' }, rows)));
+  }
+  section.taskSaved = (saved) => {
+    const index = tasks.findIndex((t) => t.id === saved.id);
+    if (index < 0) tasks.push(saved);
+    else tasks[index] = saved;
+    if (options.redraw) return options.redraw();
+    section.replaceWith(tasksCard(dayKeyValue, tasks, refresh, options));
+    const summary = main.querySelector('[data-task-summary]');
+    if (summary) summary.textContent = ` You finished ${done} of ${tasks.length} tasks.`;
+    const open = main.querySelector('[data-open-count]');
+    if (open) open.textContent = tasks.filter(actionable).length + ' open';
+  };
+  return section;
 }
 
-function gapCard(day, gap, refresh, categories) {
-  const label = h('input', { type: 'text', placeholder: 'What were you doing?', list: 'life-labels', 'aria-label': 'What you were doing' });
+let lastGap = null;
+function confirmPrivateTime(start, end, hasDraft) {
+  const dialog = h('dialog', { class: 'task-dialog', 'aria-labelledby': 'private-title' },
+    h('form', { method: 'dialog' },
+      h('header', {}, h('h2', { id: 'private-title' }, 'Keep this time private?')),
+      h('strong', { class: 'row private-range' }, icon('shield'), shortDay(dayKey(start)), ' · ', span(start, end), ' · ', duration(end - start)),
+      h('p', {}, 'Raqib will remember just these times and stop asking about them. You can reopen them later.'),
+      h('p', { class: 'hint' }, 'PC tracking stays unchanged. ' + (hasDraft ? 'Your draft will be cleared without logging it.' : 'No activity will be logged.')),
+      h('div', { class: 'capture-actions' },
+        h('button', { class: 'btn', value: 'cancel' }, 'Cancel'),
+        h('button', { class: 'btn primary', value: 'private' }, 'Mark private'))));
+  document.body.append(dialog);
+  return new Promise((resolve) => {
+    dialog.onclose = () => {
+      dialog.remove();
+      resolve(dialog.returnValue === 'private');
+    };
+    dialog.showModal();
+  });
+}
+
+function privateTimeList(day, refresh) {
+  if (!day.privateTimes?.length) return null;
+  return h('details', { class: 'private-times' },
+    h('summary', {}, 'Private time (' + day.privateTimes.length + ')'),
+    h('p', { class: 'hint' }, 'Reopen a period to see any gaps that still need logging.'),
+    h('ul', { class: 'list' }, day.privateTimes.map((period) => {
+      const times = span(period.start, period.end);
+      const reopen = oneAtATime(async () => {
+        try {
+          await api('/private-times/' + period.id, { method: 'DELETE' });
+          if (lastGap?.privateTime?.id === period.id) lastGap = null;
+          await refresh();
+          main.querySelector('.today-actions')?.showGap(period);
+          say('Private time reopened');
+        } catch (error) { handle(error); }
+      });
+      return h('li', {}, h('span', { class: 'grow' }, times, ' · ', duration(period.end - period.start)),
+        h('button', { class: 'btn sm', 'aria-label': 'Reopen ' + times, onclick: reopen }, 'Reopen'));
+    })));
+}
+
+function gapUndo(day, refresh) {
+  const saved = lastGap;
+  if (saved?.date !== day.date) return null;
+  const { entry, privateTime, draftId, draft } = saved;
+  const undo = oneAtATime(async () => {
+    try {
+      if (privateTime) await api('/private-times/' + privateTime.id, { method: 'DELETE' });
+      else await api(entry.parts ? '/entries/split/undo' : '/entries/' + entry.id + '/undo', { method: 'POST', body: entry });
+      if (!drafts.get(draftId)) drafts.write(draftId, draft);
+      if (lastGap === saved) lastGap = null;
+      await refresh();
+      main.querySelector('.today-actions')?.showGap({ start: saved.start });
+      main.querySelector(`[data-gap="${saved.start}"] input[type=text]`)?.focus();
+      say('Gap reopened');
+    } catch (error) { handle(error); }
+  });
+  const notice = h('div', { class: 'row gap-undo' },
+    h('span', { role: 'status' }, privateTime ? 'Private · ' + span(privateTime.start, privateTime.end)
+      : 'Logged ' + (entry.parts ?? [entry]).map((p) => p.label + ' · ' + span(p.start, p.end)).join(' / ')),
+    h('button', { class: 'btn sm', onclick: undo }, 'Undo'),
+    h('button', { class: 'btn ghost sm', onclick: () => { lastGap = null; notice.remove(); } }, 'Dismiss'));
+  return notice;
+}
+
+function gapCard(day, gap, refresh, categories, compact = false) {
+  const label = h('input', { type: 'text', dir: 'auto', maxlength: 200, placeholder: 'What were you doing?', list: 'life-labels', 'aria-label': 'What you were doing' });
   const category = h(
     'select',
     { 'aria-label': 'Category' },
@@ -713,48 +1358,199 @@ function gapCard(day, gap, refresh, categories) {
     categories.map((c) => h('option', { value: c }, c)),
   );
   const startInput = h('input', { type: 'time', value: clock(gap.start), 'aria-label': 'From' });
-  const endInput = h('input', { type: 'time', value: clock(gap.end === day.to ? gap.end - 60000 : gap.end), 'aria-label': 'Until' });
+  const endInput = h('input', { type: 'time', value: clock(gap.end), 'aria-label': 'Until' });
   const initial = { start: startInput.value, end: endInput.value };
-  const chips = QUICK.map(([text, cat, ic]) =>
+  const draftId = gapKey(day, gap);
+  const draft = drafts.get(draftId);
+  if (draft) {
+    label.value = draft.label;
+    category.value = draft.category;
+    startInput.value = draft.start ?? initial.start;
+    endInput.value = draft.end ?? initial.end;
+  }
+  let previousEnd = draft?.split?.previousEnd ?? null;
+  const boundary = h('input', { type: 'time', 'aria-label': 'Split at', value: draft?.split?.at ?? '' });
+  const nextLabel = h('input', { type: 'text', dir: 'auto', maxlength: 200, list: 'life-labels', placeholder: 'What happened next?', 'aria-label': 'Second activity', value: draft?.split?.label ?? '' });
+  const nextCategory = category.cloneNode(true);
+  nextCategory.setAttribute('aria-label', 'Second category');
+  nextCategory.value = draft?.split?.category ?? '';
+  const preview = h('p', { class: 'hint', 'aria-live': 'polite' });
+  const second = h('div', { class: 'gap-second', hidden: !draft?.split },
+    h('div', { class: 'row' }, h('label', { class: 'row' }, 'Split at', boundary), preview),
+    h('div', { class: 'gap-form' }, nextLabel, nextCategory));
+  const log = h('button', { class: 'btn primary', type: 'button' });
+  const toggle = h('button', { class: 'btn', type: 'button' });
+  const keepPrivate = h('button', { class: 'btn ghost keep-private', type: 'button', onclick: () => save(true) },
+    icon('shield'), 'Private');
+  const range = () => ({
+    start: startInput.value === initial.start ? gap.start : onDay(day.date, startInput.value),
+    end: endInput.value === initial.end ? gap.end : onDay(day.date, endInput.value),
+  });
+  const parts = () => splitGap(gap, { ...range(), label: label.value.trim(), category: category.value || null },
+    onDay(day.date, boundary.value), { label: nextLabel.value.trim(), category: nextCategory.value || null });
+  const update = () => {
+    toggle.textContent = second.hidden ? 'Split' : 'Cancel split';
+    keepPrivate.hidden = !second.hidden || !day.privateTimes;
+    toggle.setAttribute('aria-expanded', String(!second.hidden));
+    log.textContent = second.hidden ? 'Log it' : 'Log both';
+    if (second.hidden) return;
+    const pair = parts();
+    preview.textContent = pair ? pair.map((p) => span(p.start, p.end)).join(' / ') : 'Choose a split inside the gap.';
+  };
+  const remember = () => {
+    const value = gapDraft(label.value, category.value, startInput.value, endInput.value, initial);
+    if (!second.hidden) value.split = { at: boundary.value, label: nextLabel.value, category: nextCategory.value, previousEnd };
+    drafts.write(draftId, value.split || value.label || value.category || value.start !== null || value.end !== null ? value : null);
+    update();
+    for (const chip of chips) chip.classList.toggle('on', chip.textContent === label.value && chip.dataset.category === category.value);
+  };
+  for (const field of [label, category, startInput, endInput, boundary, nextLabel, nextCategory]) field.addEventListener('input', remember);
+  toggle.onclick = () => {
+    second.hidden = !second.hidden;
+    if (second.hidden) {
+      endInput.value = previousEnd ?? initial.end;
+    } else {
+      previousEnd = endInput.value === initial.end ? null : endInput.value;
+      const { start, end } = range();
+      // If Until was already shortened, use that time for the handoff.
+      if (end > start && end < gap.end) {
+        boundary.value = endInput.value;
+        endInput.value = initial.end;
+      } else if (!boundary.value || !parts()) {
+        boundary.value = clock(Math.round((start + end) / 120000) * 60000);
+      }
+    }
+    remember();
+    if (!second.hidden) boundary.focus();
+  };
+  update();
+  const quick = recentChoices(QUICK, day.report.entries);
+  const planned = plannedGapChoice(day.plan, gap);
+  if (planned) {
+    const cat = categories.includes(planned.category) ? planned.category : '';
+    const duplicate = quick.findIndex(([text, category]) => text === planned.label && category === cat);
+    if (duplicate !== -1) quick.splice(duplicate, 1);
+    quick.unshift([planned.label, cat, 'plan']);
+  }
+  const chips = quick.map(([text, cat, ic]) =>
     h('button', {
-      class: 'chip',
+      class: 'chip' + (ic === 'plan' ? ' planned-choice' : '') + (label.value === text && category.value === cat ? ' on' : ''),
+      'data-category': cat,
+      title: ic === 'plan' ? 'From your plan · ' + span(planned.start, planned.end) : null,
       type: 'button',
-      onclick: (e) => {
-        const picked = e.currentTarget;
+      onclick: () => {
         label.value = text;
         category.value = cat;
-        for (const chip of picked.parentElement.children) chip.classList.toggle('on', chip === picked);
+        remember();
         label.focus();
       },
     }, icon(ic), text),
   );
-  const save = oneAtATime(async () => {
+  const choices = h('div', { class: 'chips' }, chips);
+  if (chips.length > 3) {
+    const more = h('button', { class: 'chip', type: 'button', onclick: () => expand(more.getAttribute('aria-expanded') !== 'true') });
+    function expand(open) {
+      chips.slice(3).forEach((chip) => { chip.hidden = !open; });
+      more.setAttribute('aria-expanded', String(open));
+      more.textContent = open ? 'Fewer' : 'More';
+    }
+    expand(chips.slice(3).some((chip) => chip.classList.contains('on')));
+    choices.append(more);
+  }
+  const save = oneAtATime(async (isPrivate = false) => {
     const text = label.value.trim();
-    if (!text) {
+    if (!isPrivate && !text) {
       label.focus();
       say('Say what you were doing first', true);
       return;
     }
-    // Times left as they were keep the exact gap edges, including midnight.
-    const start = startInput.value === initial.start ? gap.start : onDay(day.date, startInput.value);
-    const end = endInput.value === initial.end ? gap.end : onDay(day.date, endInput.value);
+    const { start, end } = range();
+    if (!(start < end)) {
+      endInput.focus();
+      return say('Choose a start and a later end time', true);
+    }
+    if (isPrivate) {
+      if (start < gap.start || end > gap.end) return say('Choose times inside this gap', true);
+      if (!await confirmPrivateTime(start, end, !!(text || category.value))) return;
+    }
+    const pair = second.hidden ? null : parts();
+    if (!second.hidden && !pair) {
+      boundary.focus();
+      return say('Choose a split time inside this gap', true);
+    }
+    if (pair && !pair[1].label) {
+      nextLabel.focus();
+      return say('Enter the second activity', true);
+    }
+    const controls = label.closest('.gap-card').querySelectorAll('button, input, select');
+    for (const control of controls) control.disabled = true;
     try {
-      await api('/entries', { method: 'POST', body: { start, end, label: text, category: category.value || null } });
-      say(`Logged: ${text}`);
+      const afterLog = label.closest('.gap-card')?.afterLog;
+      const receipt = { draftId, draft: drafts.get(draftId), date: day.date, start: gap.start, end: gap.end };
+      if (isPrivate) {
+        const privateTime = await api('/private-times', { method: 'POST', body: { start, end } });
+        lastGap = { ...receipt, privateTime };
+        say('Marked private');
+      } else {
+        const entry = pair ? await api('/entries/split', { method: 'POST', body: { parts: pair } })
+          : await api('/entries', { method: 'POST', body: { start, end, label: text, category: category.value || null } });
+        if (entry.created != null) lastGap = { ...receipt, entry };
+        say(pair ? 'Logged both activities' : `Logged: ${text}`);
+      }
+      drafts.write(draftId, null);
+      const stillEditing = label.isConnected;
+      const page = location.hash;
       await refresh();
+      if (!stillEditing || page !== location.hash) return;
+      if (afterLog) afterLog();
+      else {
+        const remaining = [...main.querySelectorAll('[data-gap]:not(.for-later)')];
+        const next = remaining.find((row) => Number(row.dataset.gap) >= gap.start) ?? remaining[0];
+        next?.querySelector('input[type=text]')?.focus({ preventScroll: true });
+        next?.scrollIntoView({ block: 'nearest' });
+      }
     } catch (error) {
       handle(error);
+    } finally {
+      for (const control of controls) control.disabled = false;
     }
   });
+  log.onclick = () => save();
   label.addEventListener('keydown', (e) => e.key === 'Enter' && save());
+  nextLabel.addEventListener('keydown', (e) => e.key === 'Enter' && save());
   const why = gap.kind === 'idle' ? `PC on but untouched${gap.onScreen ? `, ${gap.onScreen} on screen` : ''}` : 'PC off, asleep, or locked';
-  return h(
+  const laterKey = 'later:' + draftId;
+  const resume = h('button', { class: 'btn sm', type: 'button', onclick: () => {
+    row.resumeGap();
+    label.focus();
+  } }, 'Resume');
+  const later = h('button', { class: 'btn ghost', type: 'button', 'aria-label': 'Review gap later', onclick: () => {
+    drafts.write(laterKey, true);
+    row.classList.add('for-later');
+    const next = compact && nextOpenGap(day, gap.start, drafts);
+    if (next) {
+      main.querySelector('.today-actions').showGap(next);
+      main.querySelector('[data-gap] input[type=text]')?.focus({ preventScroll: true });
+    } else resume.focus();
+    say('Set aside in this tab. The gap stays open.');
+  } }, 'Later');
+  const row = h(
     'div',
     { class: 'gap-card', 'data-gap': gap.start },
-    h('div', { class: 'gap-top' }, h('strong', {}, span(gap.start, gap.end), h('span', {}, duration(gap.ms))), h('span', { class: 'why' }, why)),
-    h('div', { class: 'chips' }, chips),
-    h('div', { class: 'gap-form' }, label, category, startInput, h('span', { class: 'to' }, 'to'), endInput, h('button', { class: 'btn primary', onclick: save }, 'Log it')),
+    h('div', { class: 'row gap-later' },
+      h('span', { class: 'grow' }, span(gap.start, gap.end), ' · For later'), resume),
+    compact ? null : h('div', { class: 'gap-top' }, h('strong', {}, span(gap.start, gap.end), h('span', {}, duration(gap.ms))), h('span', { class: 'why' }, why)),
+    choices,
+    h('div', { class: 'gap-form' }, label, category, startInput, h('span', { class: 'to' }, 'to'), endInput),
+    second,
+    h('div', { class: 'row gap-actions' }, later, keepPrivate, toggle, log),
   );
+  row.classList.toggle('for-later', !!drafts.get(laterKey));
+  row.resumeGap = () => {
+    drafts.write(laterKey, null);
+    row.classList.remove('for-later');
+  };
+  return row;
 }
 
 function gapsCard(day, refresh, { title = 'Gaps to log', note } = {}) {
@@ -762,10 +1558,12 @@ function gapsCard(day, refresh, { title = 'Gaps to log', note } = {}) {
   return card(
     title,
     note ?? (day.gaps.length ? `${day.gaps.length} left · ${duration(day.gapMs)}` : null),
+    gapUndo(day, refresh),
     datalist,
     day.gaps.length
       ? day.gaps.map((gap) => gapCard(day, gap, refresh, day.entryCategories))
       : h('p', { class: 'empty' }, 'Nothing left to log. Every stretch away from the PC is accounted for.'),
+    privateTimeList(day, refresh),
   );
 }
 
@@ -819,6 +1617,19 @@ function entryEditRow(day, e, refresh, done) {
   return row;
 }
 
+function activitySaved(saved) {
+  const key = main.querySelector('[data-log-day]')?.dataset.logDay;
+  if (!key || saved.end <= parseDay(key) || saved.start >= parseDay(shiftDay(key, 1))) return;
+  // The timeline, gaps and totals all depend on this entry. Don't replace an
+  // editor under the dialog just to refresh those views.
+  if (!main.querySelector('[data-edited], .entry-edit')) return render();
+  if (!main.querySelector('.activity-saved')) {
+    main.prepend(h('div', { class: 'row callout activity-saved', role: 'status' },
+      h('span', { class: 'grow' }, 'Activity saved. Finish your edits before refreshing the day.'),
+      h('button', { class: 'btn sm', onclick: render }, 'Refresh day')));
+  }
+}
+
 function entriesCard(day, refresh) {
   const entries = day.report.entries;
   const viewRow = (e) =>
@@ -855,13 +1666,15 @@ function entriesCard(day, refresh) {
         },
       }, '×'),
     );
-  return card(
+  const section = card(
     'You logged',
     entries.length ? `${entries.length} entr${entries.length === 1 ? 'y' : 'ies'}` : null,
     entries.length
       ? h('ul', { class: 'list' }, entries.map(viewRow))
       : h('p', { class: 'empty' }, 'Nothing logged yet. Fill in the gaps to see your whole day here.'),
   );
+  section.dataset.logDay = day.date;
+  return section;
 }
 
 function dayStats(day) {
@@ -903,7 +1716,8 @@ function ratingRow(name, scale, value, onPick) {
           'aria-label': `${name}: ${word}`,
           'aria-pressed': String(value === i + 1),
           onclick: () => onPick(value === i + 1 ? null : i + 1),
-        }, emoji),
+        }, scale === ENERGY ? h('span', { class: 'energy-meter', 'aria-hidden': 'true' },
+          h('i', { style: { width: (i * 23 + 8) + '%' } })) : emoji),
       ),
     ),
     said,
@@ -1009,9 +1823,9 @@ function noteEditor({ value = '', placeholder, label = 'Note', onSave }) {
   };
   const save = async () => {
     clearTimeout(timer);
-    if (saving) await saving;
+    while (saving) await saving;
     const text = area.value;
-    if (text === saved) return;
+    if (text === saved) return true;
     status.textContent = 'Saving…';
     saving = (async () => {
       try {
@@ -1025,6 +1839,7 @@ function noteEditor({ value = '', placeholder, label = 'Note', onSave }) {
     })();
     await saving;
     saving = null;
+    return area.value === saved;
   };
   const changed = () => {
     grow();
@@ -1196,11 +2011,19 @@ function noteEditor({ value = '', placeholder, label = 'Note', onSave }) {
     btn('↶', 'Undo (Ctrl+Z)', () => (area.focus(), document.execCommand('undo'), changed())),
     btn('↷', 'Redo (Ctrl+Y)', () => (area.focus(), document.execCommand('redo'), changed())),
   );
+  formatting.hidden = true;
+  const tools = h('button', { type: 'button', class: 'tb tb-text', 'aria-expanded': 'false',
+    onclick: () => {
+      formatting.hidden = !formatting.hidden;
+      tools.setAttribute('aria-expanded', String(!formatting.hidden));
+    },
+  }, 'Formatting');
   previewBtn.addEventListener('click', () => {
     const on = view.hidden;
     view.hidden = !on;
     area.hidden = on;
-    formatting.classList.toggle('off', on);
+    tools.hidden = on;
+    formatting.hidden = on || tools.getAttribute('aria-expanded') !== 'true';
     previewBtn.setAttribute('aria-pressed', String(on));
     previewBtn.textContent = on ? 'Write' : 'Preview';
     if (on) showPreview();
@@ -1210,7 +2033,7 @@ function noteEditor({ value = '', placeholder, label = 'Note', onSave }) {
   const box = h(
     'div',
     { class: 'note-editor' },
-    h('div', { class: 'note-toolbar', role: 'toolbar', 'aria-label': `${label} formatting` }, formatting, previewBtn),
+    h('div', { class: 'note-toolbar', role: 'group', 'aria-label': `${label} formatting` }, tools, previewBtn, formatting),
     area,
     view,
     h('div', { class: 'note-foot' }, count, status, h('button', { type: 'button', class: 'btn sm', onclick: () => save() }, 'Save')),
@@ -1227,14 +2050,14 @@ function checkinCard(dayKeyValue, part, checkins, refresh, { title, note, withNo
   const editor = withNote
     ? noteEditor({
         value: current.note ?? '',
-        placeholder: `${notePrompt ?? 'Anything that affected how you felt? (optional)'}\nTip: - for a list, - [ ] for a checklist, **bold**`,
+        placeholder: notePrompt ?? 'Anything that affected how you felt? (optional)',
         label: part === 'morning' ? 'Morning note' : 'Evening note',
         onSave: (text) => api('/checkins', { method: 'PUT', body: { day: dayKeyValue, part, note: text } }),
       })
     : null;
   const save = async (change, message) => {
     try {
-      await editor?.flush(); // so a rating click never loses what's being typed
+      if (editor && !await editor.flush()) return;
       await api('/checkins', { method: 'PUT', body: { day: dayKeyValue, part, ...change } });
       if (message) say(message);
       await refresh();
@@ -1247,7 +2070,7 @@ function checkinCard(dayKeyValue, part, checkins, refresh, { title, note, withNo
     note ?? (current.mood || current.energy ? `Saved ${clock(current.at)}` : null),
     ratingRow('Mood', MOODS, current.mood, (v) => save({ mood: v })),
     ratingRow('Energy', ENERGY, current.energy, (v) => save({ energy: v })),
-    editor,
+    editor ? reviewSection(dayKeyValue, part + '-note', part, 'Journal note', 'Optional · Saves as you type', editor) : null,
     ...extra,
   );
 }
@@ -1260,7 +2083,9 @@ function learnedCard(dayKeyValue, learned, { title } = {}) {
     label: 'What I learned',
     onSave: (text) => api('/learned', { method: 'PUT', body: { day: dayKeyValue, text } }),
   });
-  return card(title ?? (dayKeyValue === today() ? 'What I learned today' : 'What I learned'), null, editor);
+  const box = card(title ?? (dayKeyValue === today() ? 'What I learned today' : 'What I learned'), null, editor);
+  box.dataset.source = 'learned';
+  return box;
 }
 
 /** Today page: both check-ins at a glance, with a link to fill in what's missing. */
@@ -1276,8 +2101,8 @@ function moodSummaryCard(day, refresh) {
       note: done ? `Morning · saved ${clock(morning.at)}` : (morning?.mood != null || morning?.energy != null) ? 'Pick both mood and energy' : null,
       extra: [
         h('div', { class: 'mini-checkins', style: { marginTop: '8px' } }, h('div', { class: 'part' }, h('span', {}, 'Evening'), h('span', {}, evening ? `${ratingText(MOODS, evening.mood)} · energy ${evening.energy ?? '—'}/5` : 'not yet'))),
-        morning?.note ? h('div', { class: 'note-summary' }, h('h3', {}, 'Morning note'), renderNote(morning.note)) : null,
-        evening?.note ? h('div', { class: 'note-summary' }, h('h3', {}, 'Evening note'), renderNote(evening.note)) : null,
+        morning?.note ? h('div', { class: 'note-summary', 'data-source': 'morning' }, h('h3', {}, 'Morning note'), renderNote(morning.note)) : null,
+        evening?.note ? h('div', { class: 'note-summary', 'data-source': 'evening' }, h('h3', {}, 'Evening note'), renderNote(evening.note)) : null,
         !evening ? h('p', { class: 'hint', style: { marginTop: '8px' } }, 'The evening log asks again. ', h('a', { href: '#evening' }, 'Check in now')) : null,
       ],
     });
@@ -1288,8 +2113,8 @@ function moodSummaryCard(day, refresh) {
     'Mood and energy',
     null,
     h('div', { class: 'mini-checkins' }, line('Morning', morning), line('Evening', evening)),
-    morning?.note ? h('div', { class: 'note-summary' }, h('h3', {}, 'Morning note'), renderNote(morning.note)) : null,
-    evening?.note ? h('div', { class: 'note-summary' }, h('h3', {}, 'Evening note'), renderNote(evening.note)) : null,
+    morning?.note ? h('div', { class: 'note-summary', 'data-source': 'morning' }, h('h3', {}, 'Morning note'), renderNote(morning.note)) : null,
+    evening?.note ? h('div', { class: 'note-summary', 'data-source': 'evening' }, h('h3', {}, 'Evening note'), renderNote(evening.note)) : null,
     !evening && day.date === today() ? h('p', { class: 'hint', style: { marginTop: '8px' } }, 'The evening log asks again. ', h('a', { href: '#evening' }, 'Check in now')) : null,
   );
 }
@@ -1297,14 +2122,49 @@ function moodSummaryCard(day, refresh) {
 const RESULTS = [['met', 'Met'], ['partly', 'Partly'], ['missed', 'Missed']];
 
 /** The day's goals. `review` shows how each went (evening); otherwise they can be added (morning). */
-function goalsCard(dayKeyValue, goals, refresh, { title = "Today's goals", note, review = false, allowAdd = true } = {}) {
-  const input = h('input', { type: 'text', placeholder: goals.length ? 'Another goal' : 'The one thing that would make today a good day', 'aria-label': 'New goal' });
+function goalLabel(goal, tasks, refresh) {
+  const label = h('span', { class: 'grow goal-label' }, h('bdi', { dir: 'auto' }, goal.text));
+  if (!goalTasks || !tasks) return label;
+  const linked = tasks.find(t => t.id === goal.taskId);
+  if (linked) {
+    const status = linked.doneAt !== null ? 'Done' : linked.forwarded ? 'Moved to ' + shortDay(linked.forwarded) : linked.later ? 'Saved for later' : 'Open';
+    label.append(h('small', {}, status + ' · ', h('bdi', {}, linked.text), linked.target ? ' · ' + linked.target.project : ''));
+  }
+  if (goal.day < today()) return label;
+  const title = linked ? 'Change task' : 'Link task';
+  label.append(h('button', { class: 'goal-link', 'aria-label': title + ' for ' + goal.text, onclick: async () => {
+    const choices = tasks.filter(t => !t.forwarded && !t.later);
+    const select = h('select', { 'aria-label': 'Task for this goal' },
+      h('option', { value: 'new' }, 'Create a task with the goal name'),
+      choices.map(t => h('option', { value: t.id, dir: 'auto' }, t.text + (t.doneAt ? ' (done)' : ''))),
+      linked ? h('option', { value: '' }, 'Remove link') : null);
+    const match = linked ?? choices.find(t => t.text === goal.text);
+    if (match) select.value = choices.includes(match) ? String(match.id) : '';
+    const saved = await taskTargetDialog(goal.text, title,
+      [select, h('p', { class: 'hint' }, 'Task progress appears beside this goal. You decide whether the goal was met.')],
+      h('button', { class: 'btn primary', type: 'submit' }, 'Save'), async () => {
+        const taskId = select.value === 'new' ? 'new' : Number(select.value) || null;
+        await api('/goals/' + goal.id + '/task', { method: 'PUT', body: { day: goal.day, previous: goal.taskId ?? null, taskId } });
+        return true;
+      });
+    if (saved) {
+      await refresh();
+      say(select.value === 'new' ? 'Task created and linked' : select.value ? 'Task linked' : 'Link removed');
+    }
+  } }, icon('link'), title));
+  return label;
+}
+
+function goalsCard(dayKeyValue, goals, refresh, { title = "Today's goals", note, review = false, allowAdd = true, tasks } = {}) {
+  const input = h('input', { type: 'text', maxlength: 200, placeholder: goals.length ? 'Another goal' : 'The one thing that would make today a good day', 'aria-label': 'New goal' });
+  const draft = formDraft(drafts, 'goal:' + dayKeyValue, { text: input });
   const add = oneAtATime(async () => {
     const text = input.value.trim();
     if (!text) return;
+    const clear = draft.onSuccess();
     try {
       await api('/goals', { method: 'POST', body: { day: dayKeyValue, text } });
-      input.value = '';
+      clear();
       await refresh();
     } catch (error) {
       handle(error);
@@ -1331,7 +2191,7 @@ function goalsCard(dayKeyValue, goals, refresh, { title = "Today's goals", note,
             h(
               'li',
               { class: 'goal' },
-              h('span', { class: 'grow', dir: 'auto' }, goal.text),
+              goalLabel(goal, tasks, refresh),
               review || goal.result
                 ? h(
                     'span',
@@ -1475,10 +2335,101 @@ function planStrip(key, blocks, outcomes) {
  * Lays out a day's plan: blocks of time with what you'll do. Everything saves as you go.
  * `copyFrom` offers another day's plan as a starting point while this one is empty.
  */
+let hasTemplates = false;
+function templateDialog(key, blocks, refresh) {
+  if (document.querySelector('dialog[open]')) return;
+  const error = h('p', { class: 'capture-error', role: 'alert' });
+  const name = h('input', { type: 'text', maxlength: 60, placeholder: 'Workday, Gym day…', 'aria-label': 'Template name' });
+  const list = h('div', { class: 'stack' });
+  const preview = h('div', { class: 'stack', 'aria-live': 'polite' });
+  const guard = (action) => oneAtATime(async () => {
+    error.textContent = '';
+    try { await action(); } catch (e) {
+      if (e instanceof SignedOut) { dialog.close(); return handle(e); }
+      error.textContent = e.message;
+    }
+  });
+  const load = async (selected) => {
+    const templates = await api('/templates');
+    preview.replaceChildren();
+    if (!templates.length) {
+      list.replaceChildren(h('p', { class: 'hint' }, blocks.length ? 'Save this plan to use its blocks on another day.' : 'Add blocks to a day and save it as your first template.'));
+      return;
+    }
+    const picker = h('select', { 'aria-label': 'Saved templates' }, templates.map((t) => h('option', { value: t.id }, t.name)));
+    if (selected) picker.value = String(selected);
+    const url = () => '/templates/' + picker.value + '?day=' + key;
+    const show = async () => {
+      const path = url();
+      preview.replaceChildren();
+      const result = await api(path);
+      if (path !== url() || !picker.isConnected) return;
+      const choices = [];
+      const apply = h('button', { class: 'btn primary', onclick: guard(async () => {
+        const selected = choices.filter((c) => c.checked).map((c) => Number(c.value));
+        const { added } = await api(path, { method: 'POST', body: { selected } });
+        if (!added.length) {
+          await show();
+          error.textContent = 'The plan changed. Check the updated preview.';
+          return;
+        }
+        dialog.close();
+        say(`Added ${added.length} of ${selected.length} selected blocks`);
+        await refresh();
+      }) });
+      const count = () => {
+        const n = choices.filter((input) => input.checked).length;
+        apply.disabled = !n;
+        apply.textContent = n ? 'Add ' + n + (n === 1 ? ' block' : ' blocks') : 'No blocks selected';
+      };
+      const rows = result.blocks.map((b) => {
+        const past = b.start < Date.now();
+        const choice = h('input', { type: 'checkbox', value: b.index, disabled: !!b.reason, checked: !b.reason && !past, onchange: count });
+        choices.push(choice);
+        return h('label', { class: 'template-block' }, choice,
+          h('span', { class: 'grow' }, h('bdi', { dir: 'auto' }, b.label),
+            h('small', {}, span(b.start, b.end), dayKey(b.end) === key ? '' : ' · next day',
+              b.reason ? ' · ' + b.reason : past ? ' · already started' : '')));
+      });
+      count();
+      preview.replaceChildren(h('div', {}, rows), apply);
+    };
+    picker.onchange = () => show().catch(handle);
+    list.replaceChildren(h('div', { class: 'row' }, picker,
+      h('button', { class: 'btn ghost danger sm', onclick: guard(async () => {
+        if (!confirm('Delete the template “' + picker.selectedOptions[0].textContent + '”? Plans already made will stay.')) return;
+        await api('/templates/' + picker.value, { method: 'DELETE' });
+        await load();
+      }) }, 'Delete template')));
+    await show();
+  };
+  const save = guard(async () => {
+    if (!name.value.trim()) { name.focus(); throw new Error('Name the template first.'); }
+    const made = await api('/templates', { method: 'POST', body: { day: key, name: name.value.trim() } });
+    name.value = '';
+    await load(made.id);
+    say('Template saved');
+  });
+  name.onkeydown = (e) => { if (e.key === 'Enter') save(); };
+  const dialog = h('dialog', { class: 'task-dialog templates', 'aria-labelledby': 'templates-title' },
+    h('div', { class: 'stack' },
+      h('header', {}, h('h2', { id: 'templates-title' }, 'Day templates'),
+        h('button', { class: 'icon-btn', 'aria-label': 'Close', onclick: () => dialog.close() }, icon('close'))),
+      blocks.length ? h('div', {}, h('p', { class: 'hint' }, 'Save the current plan · ' + shortDay(key)),
+        h('div', { class: 'row' }, name, h('button', { class: 'btn soft', onclick: save }, 'Save template'))) : null,
+      h('p', { class: 'hint' }, 'Preview for ' + shortDay(key) + '. Existing blocks stay in place.'),
+      list, error, preview));
+  dialog.onclose = () => dialog.remove();
+  document.body.append(dialog);
+  dialog.showModal();
+  guard(() => load())();
+}
+
 function planEditor(key, blocks, refresh, categories, { title = 'Plan the day', note, copyFrom, outcomes } = {}) {
-  const call = async (path, options, message) => {
+  const call = async (path, options, message, onSaved) => {
     try {
       await api(path, options);
+      onSaved?.();
       if (message) say(message);
       await refresh();
     } catch (error) {
@@ -1500,22 +2451,25 @@ function planEditor(key, blocks, refresh, categories, { title = 'Plan the day', 
     const label = h('input', { type: 'text', dir: 'auto', value: b.label, 'aria-label': 'What you plan to do' });
     const category = categorySelect(b.category);
     category.value = b.category ?? '';
-    const before = () => [startInput.value, endInput.value, label.value.trim(), category.value].join('|');
+    const fixed = h('input', { type: 'checkbox', checked: b.fixed, 'aria-label': 'Fixed time for ' + b.label });
+    const before = () => [startInput.value, endInput.value, label.value.trim(), category.value, fixed.checked].join('|');
     const initial = before();
     const save = oneAtATime(async () => {
       if (before() === initial) return;
       if (!label.value.trim()) return say('Say what you plan to do', true);
-      await call(`/plan/${b.id}`, { method: 'PUT', body: { ...blockTimes(key, startInput.value, endInput.value), label: label.value.trim(), category: category.value || null } });
+      await call(`/plan/${b.id}`, { method: 'PUT', body: { ...blockTimes(key, startInput.value, endInput.value), label: label.value.trim(), category: category.value || null, fixed: fixed.checked } });
     });
     const row = h(
       'li',
       { class: 'plan-row' },
       startInput, h('span', { class: 'to' }, '–'), endInput, label, category,
+      h('label', { class: 'row hint' }, fixed, 'Fixed time'),
       h('button', { class: 'icon-btn', title: 'Remove block', 'aria-label': `Remove ${b.label}`, onclick: () => call(`/plan/${b.id}`, { method: 'DELETE' }) }, '×'),
     );
     // Saves once you leave the row, so typing a time doesn't redraw the page under you.
     row.addEventListener('focusout', (e) => !row.contains(e.relatedTarget) && save());
     category.addEventListener('change', save);
+    fixed.addEventListener('change', save);
     label.addEventListener('keydown', (e) => e.key === 'Enter' && save());
     return row;
   });
@@ -1534,24 +2488,27 @@ function planEditor(key, blocks, refresh, categories, { title = 'Plan the day', 
   const [sh, sm] = startDefault.split(':').map(Number);
   const startInput = h('input', { type: 'time', value: startDefault, 'aria-label': 'From' });
   const endInput = h('input', { type: 'time', value: `${pad((sh + 1) % 24)}:${pad(sm)}`, 'aria-label': 'Until' });
-  const label = h('input', { type: 'text', dir: 'auto', placeholder: 'What will you do?', 'aria-label': 'What you plan to do' });
+  const label = h('input', { type: 'text', dir: 'auto', maxlength: 200, placeholder: 'What will you do?', 'aria-label': 'What you plan to do' });
   const category = categorySelect(null);
+  const draft = formDraft(drafts, 'plan:' + key, { label, category, start: startInput, end: endInput });
   const add = oneAtATime(async () => {
     const text = label.value.trim();
     if (!text) {
       label.focus();
       return say('Say what you plan to do', true);
     }
-    await call('/plan', { method: 'POST', body: { day: key, ...blockTimes(key, startInput.value, endInput.value), label: text, category: category.value || null } });
+    if (!startInput.value || !endInput.value) return say('Choose both times', true);
+    await call('/plan', { method: 'POST', body: { day: key, ...blockTimes(key, startInput.value, endInput.value), label: text, category: category.value || null } }, null, draft.onSuccess());
   });
   label.addEventListener('keydown', (e) => e.key === 'Enter' && add());
   const chips = PLAN_QUICK.map(([text, cat, ic]) =>
     h('button', {
-      class: 'chip',
+      class: 'chip' + (label.value === text && category.value === cat ? ' on' : ''),
       type: 'button',
       onclick: (e) => {
         label.value = text;
         category.value = cat;
+        draft.remember();
         for (const chip of e.currentTarget.parentElement.children) chip.classList.toggle('on', chip === e.currentTarget);
         label.focus();
       },
@@ -1562,6 +2519,7 @@ function planEditor(key, blocks, refresh, categories, { title = 'Plan the day', 
   return card(
     title,
     note ?? (blocks.length ? `${blocks.length} block${blocks.length === 1 ? '' : 's'} · ${duration(plannedMs)} planned` : 'What you’ll do, and when'),
+    hasTemplates ? h('button', { class: 'btn soft sm', style: { marginBottom: '10px' }, onclick: () => templateDialog(key, blocks, refresh) }, icon('plan'), 'Day templates') : null,
     blocks.length ? planStrip(key, blocks, outcomes) : null,
     blocks.length ? h('ul', { class: 'list plan-list' }, rows) : h('p', { class: 'empty' }, 'Nothing planned yet. Add the day’s main blocks: work, study, the gym, time with people.'),
     !blocks.length && copyFrom?.count
@@ -1572,6 +2530,96 @@ function planEditor(key, blocks, refresh, categories, { title = 'Plan the day', 
     h('div', { class: 'chips plan-chips' }, chips),
     h('div', { class: 'plan-form' }, startInput, h('span', { class: 'to' }, 'to'), endInput, label, category, h('button', { class: 'btn primary', onclick: add }, icon('plus'), 'Add')),
   );
+}
+
+/** The day whose "Change the plan" is open. Every change redraws the page, so this keeps it open until Finish. */
+let planEditing = null;
+
+function adjustDialog(day, editPlan, refresh) {
+  const blocks = day.plan.filter((b) => !b.fixed && b.end > Date.now() + 60000);
+  if (!blocks.length) return editPlan();
+  const tomorrow = shiftDay(day.date, 1);
+  const choose = h('select', { 'aria-label': 'Block to shorten' },
+    blocks.map((b) => h('option', { value: b.id }, span(b.start, b.end) + ' · ' + b.label)));
+  const start = h('input', { type: 'time', 'aria-label': 'New start today' });
+  const move = h('input', { type: 'checkbox' });
+  const time = h('input', { type: 'time', 'aria-label': 'Start tomorrow', disabled: true });
+  const result = h('div', { class: 'change-preview', role: 'status' });
+  const error = h('p', { class: 'capture-error', role: 'alert' });
+  const next = h('p', { class: 'hint' });
+  const endpoint = () => '/plan/' + choose.value + '/adjust';
+  let ready, ticket = 0;
+  const apply = h('button', { class: 'btn primary', disabled: true, onclick: oneAtATime(async () => {
+    if (!ready) return;
+    apply.disabled = true;
+    try {
+      await api(endpoint(), { method: 'PUT', body: ready });
+      dialog.close();
+      await refresh();
+      say('Plan adjusted');
+    } catch (e) { error.textContent = e.message; }
+  }) }, 'Apply changes');
+  async function preview() {
+    const turn = ++ticket;
+    ready = null;
+    apply.disabled = true;
+    time.disabled = !move.checked;
+    result.replaceChildren();
+    error.textContent = '';
+    const body = { start: onDay(day.date, start.value), tomorrow: move.checked ? onDay(tomorrow, time.value) : null };
+    if (!start.value || clock(body.start) !== start.value || (move.checked && (!time.value || clock(body.tomorrow) !== time.value))) {
+      error.textContent = 'Choose a valid local time.';
+      return;
+    }
+    try {
+      const { original, revised, extra, version } = await api(endpoint(), { method: 'POST', body });
+      if (ticket !== turn) return;
+      const line = (label, b) => h('div', {}, h('span', {}, label), h('b', { class: 'num' }, span(b.start, b.end) + ' · ' + duration(b.end - b.start)));
+      result.append(line('Original', original), line('Today', revised));
+      if (extra) result.append(line('Tomorrow', extra));
+      else result.append(h('p', { class: 'hint' }, duration(revised.start - original.start) + ' left unscheduled.'));
+      ready = { ...body, version };
+      apply.disabled = false;
+    } catch (e) { if (turn === ticket) error.textContent = e.message; }
+  }
+  function reset() {
+    const b = blocks[choose.selectedIndex];
+    const later = day.plan.find((other) => other.start >= b.end);
+    next.textContent = later ? 'Next · ' + clock(later.start) + ' ' + later.label + (later.fixed ? ' · fixed' : '') : 'No later blocks today.';
+    const delay = Math.min(15, Math.max(1, Math.floor((b.end - b.start) / 120000)));
+    start.value = clock(Math.max(Math.ceil(Date.now() / 60000) * 60000, b.start < Date.now() ? b.start + 60000 : b.start + delay * 60000));
+    time.value = clock(b.start);
+    preview();
+  }
+  choose.onchange = reset;
+  start.oninput = time.oninput = move.onchange = preview;
+  const dialog = h('dialog', { class: 'task-dialog templates', 'aria-label': 'Adjust remaining time' },
+    h('div', { class: 'stack' }, h('h2', {}, 'Adjust remaining time'),
+      h('p', { class: 'hint' }, 'Only the selected block changes. Fixed times and finished blocks stay in place.'),
+      choose, next, h('label', { class: 'field' }, h('span', {}, 'New start today'), start),
+      h('label', { class: 'template-block' }, move, 'Move the difference to tomorrow'), time,
+      result, error,
+      h('div', { class: 'capture-actions' }, h('button', { class: 'btn', onclick: () => dialog.close() }, 'Keep my plan'), apply),
+      h('button', { class: 'btn ghost', onclick: () => { dialog.close(); editPlan(); } }, 'Edit all blocks and fixed times')));
+  dialog.onclose = () => dialog.remove();
+  document.body.append(dialog);
+  dialog.showModal();
+  reset();
+}
+
+function planHistory(day, refresh, latestOnly = false) {
+  const changes = day.planChanges ?? [];
+  const canUndo = (c) => day.date === today() && c.undoable && c.original.end > day.now;
+  const rows = latestOnly ? changes.filter(canUndo).slice(0, 1) : changes;
+  if (!rows.length) return null;
+  return h('div', { class: 'plan-history' }, rows.map((c) =>
+    h('div', { class: 'row' },
+      h('span', { class: 'grow' }, h('bdi', {}, c.original.label), ' · ', h('s', {}, span(c.original.start, c.original.end)),
+        ' → ', span(c.revised.start, c.revised.end), c.moved ? ' · ' + shortDay(c.moved.day) + ' ' + span(c.moved.start, c.moved.end) : ''),
+      canUndo(c) ? h('button', { class: 'btn sm', onclick: oneAtATime(async () => {
+        try { await api('/plan-changes/' + c.id + '/undo', { method: 'POST' }); await refresh(); say('Original plan restored'); }
+        catch (e) { handle(e); }
+      }) }, 'Undo change') : null)));
 }
 
 /** Each planned block next to what actually filled its time. */
@@ -1590,7 +2638,7 @@ function planVsActualCard(day, refresh, { title = 'Plan vs what happened', edita
       'li',
       { class: 'pva' },
       h('div', { class: 'pva-top' },
-        h('span', { class: 'time' }, span(b.start, b.end)),
+        h('span', { class: 'time' }, span(b.start, b.end), b.fixed ? ' · Fixed' : ''),
         h('span', { class: 'grow', dir: 'auto' }, h('strong', {}, b.label), b.category ? h('span', { class: 'time' }, ` · ${planCategoryName(b.category)}`) : null),
         h('span', { class: `badge ${tone}` }, word),
       ),
@@ -1602,26 +2650,313 @@ function planVsActualCard(day, refresh, { title = 'Plan vs what happened', edita
       did.length ? h('div', { class: 'pva-did' }, h('span', { class: 'time' }, 'Did: '), did) : null,
     );
   });
-  const editor = editable ? h('div', { class: 'pva-edit', hidden: true }, planEditor(day.date, day.plan, refresh, day.entryCategories, { title: 'Change the plan', copyFrom })) : null;
-  return card(
+  const editor = editable ? h('div', { class: 'pva-edit' }, planEditor(day.date, day.plan, refresh, day.entryCategories, { title: 'Change the plan', copyFrom })) : null;
+  const openRow = h('div', { class: 'row', style: { marginTop: '10px' } }, h('button', { class: 'btn sm', onclick: () => showEditor(true) }, 'Change the plan'));
+  const finish = h('button', { class: 'btn primary', onclick: () => showEditor(false) }, 'Finish');
+  // Pressing Finish also leaves the row being edited, which saves it and redraws the page
+  // before the click lands. Note it on the press, so that redraw already comes back closed.
+  finish.addEventListener('mousedown', () => (planEditing = null));
+  const showEditor = (open) => {
+    planEditing = open ? day.date : null;
+    editor.hidden = !open;
+    openRow.hidden = open;
+  };
+  if (editor) {
+    editor.append(h('div', { class: 'row', style: { marginTop: '12px', justifyContent: 'flex-end' } }, finish));
+    showEditor(planEditing === day.date || !!drafts.get('plan:' + day.date));
+  }
+  const plan = card(
     title,
     summary,
     planStrip(day.date, day.plan, pc.blocks),
     h('ul', { class: 'list' }, items),
-    editor
-      ? [h('div', { class: 'row', style: { marginTop: '10px' } }, h('button', { class: 'btn sm', onclick: () => (editor.hidden = !editor.hidden) }, 'Change the plan')), editor]
-      : null,
+    fold('Original times and adjustments', planHistory(day, refresh)),
+    editor ? [openRow, editor] : null,
   );
+  if (editor) plan.openEditor = () => showEditor(true);
+  return plan;
 }
 
 // ------------------------------------------------------------------ pages
 
+let priority;
+try { priority = JSON.parse(localStorage.getItem('raqib.priority')); } catch {}
+
+function isPriority(task) {
+  return priority?.day === task.day && priority?.id === task.id;
+}
+
+function savePriority(task) {
+  priority = task ? { day: task.day, id: task.id } : null;
+  try { localStorage.setItem('raqib.priority', JSON.stringify(priority)); } catch {}
+}
+
+// Leave open forms, scroll position and any running focus session alone.
+function refreshPriority() {
+  for (const node of main.querySelectorAll('[data-priority]')) node.refreshPriority();
+}
+
+function pinTask(task) {
+  return priorityButton(() => task, task.text);
+}
+
+function priorityButton(resolve, label) {
+  const task = resolve();
+  if (!task || !actionable(task) || task.day !== today()) return null;
+  const button = h('button', { type: 'button', class: 'icon-btn pin', 'data-priority': true,
+    onclick: () => {
+      const current = resolve();
+      if (current.day !== today()) return say('The day changed. Refresh to see today’s tasks.', true);
+      savePriority(isPriority(current) ? null : current);
+      refreshPriority();
+      say(priority ? 'Pinned as today’s priority' : 'Priority unpinned');
+    },
+  }, icon('pin'));
+  button.refreshPriority = () => {
+    const chosen = isPriority(resolve());
+    button.title = chosen ? 'Unpin' : 'Pin as priority';
+    button.setAttribute('aria-label', button.title + ': ' + label);
+    button.setAttribute('aria-pressed', String(chosen));
+  };
+  button.refreshPriority();
+  return button;
+}
+
+function fold(label, ...content) {
+  const items = content.flat().filter(Boolean);
+  if (!items.length) return null;
+  return h('details', { class: 'daily-fold' }, h('summary', {}, label), h('div', { class: 'stack' }, items));
+}
+
+// Keep only the layout preference across visits. The contents always come
+// from the selected day, including when the page refreshes in the background.
+function todaySection(id, symbol, title, detail, ...cards) {
+  const key = 'raqib.today.' + id;
+  const section = fold(h('span', { class: 'section-label' }, icon(symbol),
+    h('span', {}, title, h('small', {}, detail)), icon('right')), ...cards);
+  if (!section) return null;
+  section.classList.add('today-section');
+  section.open = stored(key, ['open', 'closed'], 'closed') === 'open';
+  section.addEventListener('toggle', () => {
+    if (section.isConnected) remember(key, section.open ? 'open' : 'closed');
+  });
+  return section;
+}
+
+let hasFocusSessions = false;
+let eveningSettings;
+function focusTimer(session) {
+  const time = h('strong', { class: 'num', role: 'timer' });
+  const stop = h('button', { class: 'btn sm', onclick: oneAtATime(async () => {
+    try {
+      await api('/focus/' + session.id, { method: 'DELETE' });
+      say('Session ended. Your task is still open.');
+      await render();
+    } catch (error) { handle(error); await render(); }
+  }) }, 'End focus');
+  const tick = () => {
+    const now = Date.now();
+    const seconds = Math.max(0, Math.ceil((session.ends ? session.ends - now : now - session.started) / 1000));
+    time.textContent = `${pad(Math.floor(seconds / 60))}:${pad(seconds % 60)}` + (session.ends ? ' left' : ' elapsed');
+    if (now >= session.expires) {
+      time.textContent = session.ends ? 'Timer finished' : 'Stopped after 4 hours';
+      stop.replaceWith(h('button', { class: 'btn sm', onclick: () => render() }, 'Dismiss'));
+      return;
+    }
+    setTimeout(() => { if (time.isConnected) tick(); }, 1000);
+  };
+  const row = h('div', { class: 'row focus-timer' }, time, stop);
+  tick();
+  return row;
+}
+
+function focusDialog(task, plan) {
+  if (document.querySelector('dialog[open]')) return;
+  const { minutes, until } = focusWindow(plan, Date.now());
+  const suggested = minutes || 25;
+  const options = [...new Set([suggested, 15, 25, 50, 90])].sort((a, b) => a - b);
+  const length = h('select', { 'aria-label': 'Duration' },
+    options.map(n => h('option', { value: n, selected: n === suggested }, n + (n === 1 ? ' minute' : ' minutes'))),
+    h('option', { value: '' }, 'Open-ended (up to 4 hours)'));
+  const fit = h('p', { class: 'hint', role: 'status' });
+  const describe = () => {
+    if (!until) return;
+    const end = Date.now() + Number(length.value) * 60000;
+    fit.textContent = length.value && end <= until
+      ? 'Ends at ' + clock(end) + ' · Your plan changes at ' + clock(until)
+      : 'Your plan changes at ' + clock(until) + '. This session may run past it.';
+  };
+  length.onchange = describe;
+  describe();
+  const error = h('div', { role: 'alert', class: 'capture-error' });
+  const start = h('button', { class: 'btn primary', onclick: oneAtATime(async () => {
+    try {
+      await api('/focus', { method: 'POST', body: { taskId: task.id, minutes: length.value ? Number(length.value) : null } });
+      dialog.close();
+      await render();
+    } catch (e) { error.textContent = e.message; }
+  }) }, 'Start focus');
+  const dialog = h('dialog', { class: 'task-dialog templates', 'aria-label': 'Focus session' },
+    h('div', { class: 'stack' },
+      h('h2', {}, 'Focus session'), h('p', { dir: 'auto' }, task.text), length, until ? fit : null,
+      h('p', { class: 'hint' }, 'Routine check-ins wait until you finish. Scheduled reminders still arrive. Ending a session leaves the task open.'),
+      error, h('div', { class: 'capture-actions' }, h('button', { class: 'btn', onclick: () => dialog.close() }, 'Cancel'), start)));
+  dialog.onclose = () => dialog.remove();
+  document.body.append(dialog);
+  dialog.showModal();
+}
+
+function todayFocus(day, refresh, editPlan, addTask) {
+  const session = day.session;
+  const { task, pinned, active, next, nextFixed } = currentFocus(day, session ? { day: day.date, id: session.taskId } : priority);
+  const canFocus = task && !session && hasFocusSessions;
+  const { minutes } = focusWindow(day.plan, day.now);
+  const complete = oneAtATime(async () => {
+    try {
+      await setTaskDone(task, true, refresh);
+    } catch (error) { handle(error); }
+  });
+  const schedule = (caption, block, time) => h('div', { class: 'focus-line' },
+    h('span', {}, caption), h('bdi', { dir: 'auto' }, block.label, block.fixed && caption !== 'Fixed' ? ' · Fixed' : ''), h('time', {}, time));
+  const focus = h('section', { class: 'focus-card', 'aria-label': 'Today at a glance' },
+    h('div', { class: 'focus-label' }, icon(pinned ? 'pin' : 'today'), session ? 'Focusing' : pinned ? 'Main priority' : task ? 'Next task' : 'Today'),
+    h('h2', { dir: 'auto' }, session?.text ?? task?.text ?? (day.tasks.some(t => t.forwarded || t.later) ? 'No tasks left for today' : day.tasks.length ? 'All tasks done' : 'What comes first?')),
+    task?.target ? h('a', { class: 'focus-target', href: '#projects/' + task.target.projectId },
+      icon('link'), h('bdi', {}, task.target.project + ' · ' + task.target.title),
+      task.target.todayTarget !== null && task.target.total !== null
+        ? ' · ' + task.target.doneToday + ' of ' + amountText(task.target.todayTarget, task.target.unit) + ' today' : null) : null,
+    task && taskNotes && (!session || pinned) ? h('button', {
+      class: 'resume-step', onclick: () => taskDialog(task),
+      'aria-label': task.resumeNote ? 'Edit resume note' : 'Add next step',
+      'aria-describedby': task.resumeNote ? 'focus-note' : null,
+    }, icon(task.resumeNote ? 'arrowin' : 'plus'), h('bdi', { id: 'focus-note', dir: 'auto' }, task.resumeNote || 'Add next step')) : null,
+    session ? focusTimer(session) : null,
+    h('div', { class: 'row' },
+      canFocus ? h('button', { class: 'btn primary', onclick: () => focusDialog(task, day.plan) }, icon('today'), minutes ? 'Focus · ' + minutes + ' min' : 'Focus') : null,
+      task && (!session || pinned) ? h('button', { class: canFocus ? 'btn' : 'btn primary', onclick: complete }, icon('check'), 'Mark done')
+        : !session ? h('button', { class: 'btn primary', onclick: addTask }, icon('plus'), 'Add a task') : null,
+      h('button', { class: 'btn ghost', onclick: () => adjustDialog(day, editPlan, refresh) }, icon('plan'), day.plan.length ? 'Adjust plan' : 'Plan today'),
+    ),
+    h('div', { class: 'focus-schedule' },
+      active ? schedule('Now', active, duration(active.end - day.now) + ' left') : null,
+      next ? schedule('Next', next, clock(next.start)) : null,
+      nextFixed && nextFixed !== next ? schedule('Fixed', nextFixed, clock(nextFixed.start)) : null,
+      !active && !next ? h('span', {}, day.plan.length ? 'No more planned blocks today' : 'No time blocks planned yet') : null,
+    ),
+    planHistory(day, refresh, true),
+    day.experiment?.dates[day.date] !== undefined
+      ? h('div', { class: 'trial-today' }, h('a', { href: '#week' }, 'Weekly experiment'), trialDay(day.experiment, day.date, refresh, day.experiment.title)) : null,
+  );
+  if (!session) {
+    focus.dataset.priority = '';
+    focus.refreshPriority = () => focus.replaceWith(todayFocus(day, refresh, editPlan, addTask));
+  }
+  return focus;
+}
+
+function breakPauseControl(day, back = false) {
+  if (day.breakPauseUntil === undefined) return null;
+  const paused = day.breakPauseUntil > Date.now();
+  const button = h('button', { class: 'btn sm ghost', onclick: oneAtATime(async () => {
+    try {
+      const { until } = await api('/break-pause', { method: paused ? 'DELETE' : 'POST' });
+      if (back && until) return closeOr('#today');
+      await render();
+      say(until ? 'Break prompts paused until ' + clock(until) + '. Reminders stay on.' : 'Break prompts resumed');
+    } catch (error) { handle(error); }
+  }) }, paused ? 'Resume break prompts' : 'Pause break prompts for 1 hour');
+  return h('div', { class: 'row break-pause' }, paused ? h('span', { class: 'hint' }, 'Paused until ' + clock(day.breakPauseUntil)) : null, button);
+}
+
+function todayActions(day, refresh, editPlan) {
+  const stateKey = 'today:' + day.date;
+  const state = drafts.get(stateKey) ?? {};
+  const { left } = currentFocus(day, priority);
+  const focus = todayFocus(day, refresh, editPlan, () => {
+    show(false);
+    tasks.querySelector('input[type=text]').focus();
+  });
+  const tasks = tasksCard(day.date, day.tasks, refresh, {
+    extra: pinTask, groupDone: true,
+    redraw: () => node.replaceWith(todayActions(day, refresh, editPlan)),
+  });
+  tasks.id = 'today-tasks';
+  const gaps = h('div', { id: 'today-gaps' });
+  const undo = gapUndo(day, refresh);
+  if (undo) gaps.append(undo);
+  const taskTab = h('button', { 'aria-controls': tasks.id, onclick: () => show(false) },
+    icon('check'), left ? `${left} task${left === 1 ? '' : 's'} left` : 'Tasks');
+  const gapTab = h('button', { 'aria-controls': gaps.id, onclick: () => show(true) },
+    icon(day.gaps.length || !day.privateTimes?.length ? 'today' : 'shield'),
+    day.gaps.length ? `${day.gaps.length} gap${day.gaps.length === 1 ? '' : 's'} · ${duration(day.gapMs)}`
+      : day.privateTimes?.length ? 'Private time' : 'No gaps');
+  const picker = h('select', { 'aria-label': 'Gap to log' });
+  const form = h('div');
+  const choose = (gap) => {
+    picker.value = String(gap.start);
+    state.start = gap.start;
+    form.replaceChildren(gapCard(day, gap, refresh, day.entryCategories, true));
+  };
+  if (day.gaps.length) {
+    for (const gap of day.gaps) {
+      picker.append(h('option', { value: gap.start }, `${span(gap.start, gap.end)} · ${duration(gap.ms)} · ${gap.kind === 'idle' ? 'Idle' : 'Away'}`));
+    }
+    picker.onchange = () => {
+      choose(day.gaps[picker.selectedIndex]);
+      drafts.write(stateKey, state);
+    };
+    gaps.append(picker, h('datalist', { id: 'life-labels' }, QUICK.map(([text]) => h('option', { value: text }))), form);
+  } else {
+    gaps.append(h('p', { class: 'empty' }, 'All gaps accounted for.'));
+  }
+  const privateList = privateTimeList(day, refresh);
+  if (privateList) gaps.append(privateList);
+  function show(open, gap, remember = true) {
+    tasks.hidden = open;
+    gaps.hidden = !open;
+    taskTab.setAttribute('aria-pressed', String(!open));
+    gapTab.setAttribute('aria-pressed', String(open));
+    state.gaps = open;
+    if (open && day.gaps.length) {
+      const selected = day.gaps.find((g) => g.end > (gap?.start ?? state.start)) ?? day.gaps[0];
+      choose(gap ? selected : nextOpenGap(day, state.start, drafts) ?? selected);
+    }
+    if (remember) drafts.write(stateKey, state);
+  }
+  show(Boolean(state.gaps), null, false);
+  const panel = h('section', { class: 'card today-panel', 'aria-label': 'Daily actions' },
+    h('div', { class: 'today-switch' }, taskTab, gapTab), tasks, gaps,
+    day.breakPauseUntil > Date.now() ? breakPauseControl(day) : null);
+  if (!day.breakPauseUntil && day.gaps.length) gaps.append(breakPauseControl(day) ?? '');
+  const node = h('div', { class: 'today-actions' }, focus, panel);
+  node.showGap = (gap) => show(true, gap);
+  node.showTasks = () => show(false);
+  return node;
+}
+
 async function todayPage(date) {
   const key = date ?? today();
-  const [day, { projects }, before] = await Promise.all([api(`/day?date=${key}`), api(`/projects?date=${key}`), api(`/plan?date=${shiftDay(key, -1)}`)]);
+  const [day, { projects }, before, focus] = await Promise.all([api(`/day?date=${key}`), api(`/projects?date=${key}`), api(`/plan?date=${shiftDay(key, -1)}`),
+    hasFocusSessions && key === today() ? api('/focus') : null]);
+  day.session = focus?.session;
   const refresh = () => render();
   const isToday = key === today();
+  // The first block turns the empty planner into the plan card: keep its editor open to add the rest.
+  const planFirst = () => {
+    planEditing = key;
+    return refresh();
+  };
   const copyFrom = { day: before.day, count: before.blocks.length, label: "yesterday's plan" };
+  const plan = day.plan.length
+    ? planVsActualCard(day, refresh, { title: isToday ? 'Your plan so far' : 'Plan vs what happened', editable: key >= today(), copyFrom })
+    : key >= today() ? planEditor(key, [], planFirst, day.entryCategories, { title: isToday ? 'Plan today' : 'Plan this day', copyFrom }) : null;
+  const actions = isToday ? todayActions(day, refresh, () => {
+    plan.closest('details').open = true;
+    plan.openEditor?.();
+    const first = plan.querySelector('input');
+    (first ?? plan).scrollIntoView({ block: 'center' });
+    first?.focus({ preventScroll: true });
+  }) : null;
   setTopnav(key, '#today');
   const head = h(
     'div',
@@ -1632,36 +2967,91 @@ async function todayPage(date) {
       h('h1', {}, isToday ? 'Today' : longDate(key)),
       h('p', {}, [isToday ? longDate(key) : null, `${duration(day.activeMs)} on the PC`, `${duration(day.focusMs)} focused`, day.gaps.length ? `${day.gaps.length} gap${day.gaps.length === 1 ? '' : 's'} to log` : null].filter(Boolean).join(' · ')),
     ),
-    h('a', { class: 'btn primary', href: isToday ? '#evening' : `#evening/${key}` }, icon('evening'), 'Evening log'),
+    allowed('evening') && key <= today() && (!isToday || (eveningSettings?.enabled && clock(day.now) >= eveningSettings.at && !day.session))
+      ? h('a', { class: 'btn soft', href: isToday ? '#evening' : `#evening/${key}` }, icon('evening'), isToday ? 'Review my day' : 'Evening log') : null,
   );
+  const timeline = timelineCard(day, (gap) => main.querySelector('.today-actions')?.showGap(gap));
+  const goals = goalsCard(key, day.goals, refresh, { title: isToday ? "Today's goals" : 'Goals', review: true, allowAdd: key >= today(), tasks: day.tasks });
+  const glance = projectsGlanceCard(key, projects);
+  const notes = [quickNotesCard(day), moodSummaryCard(day, refresh), learnedCard(key, day.learned)];
+  const sleep = sleepCard(day, refresh, { title: isToday ? 'Last night' : 'Sleep' });
+  const activity = [multitaskCard(day), screensCard(day)];
+  if (isToday) {
+    const count = (n, label) => `${n} ${label}${n === 1 ? '' : 's'}`;
+    const active = projects.filter((p) => p.status === 'active');
+    const morning = day.checkins.find((c) => c.part === 'morning');
+    const entries = day.report.entries.length;
+    return [
+      head,
+      allowed('health') ? day.openWorkouts?.map((w) =>
+        h('div', { class: 'row workout-resume' },
+          h('div', { class: 'grow' }, h('strong', {}, w.name), h('div', { class: 'hint' }, `${w.sets} ${w.sets === 1 ? 'set' : 'sets'} logged today`)),
+          h('a', { class: 'btn soft sm', href: `#health/${key}/${w.planDayId}` }, 'Resume workout'))) : null,
+      actions,
+      timeline,
+      h('div', { class: 'grid cols-2 today-sections' },
+        h('div', { class: 'stack' },
+          todaySection('plan', 'plan', 'Plan and goals', count(day.plan.length, 'block') + ' · ' + count(day.goals.length, 'goal'), plan, goals),
+          todaySection('projects', 'projects', 'Projects and targets', `${active.filter(answeredToday).length} of ${active.length} reviewed`, glance)),
+        h('div', { class: 'stack' },
+          todaySection('activity', 'reports', 'Time log and activity', `${entries} ${entries === 1 ? 'entry' : 'entries'} · ${duration(day.report.trackedMs)} recorded`,
+            entriesCard(day, refresh), dayStats(day), categoriesCard(day), activity),
+          todaySection('notes', 'morning', 'Check-ins, notes and sleep',
+            morning?.mood && morning?.energy ? `${moodWord(morning.mood)} · Energy ${morning.energy}/5` : 'Check in for the morning', notes, sleep))),
+    ];
+  }
+  if (key < today()) return [
+    head, dayStats(day),
+    h('div', { class: 'grid cols-2' },
+      h('div', { class: 'stack' },
+        gapsCard(day, refresh),
+        reviewSection(key, 'past-plan', 'plan', 'Plan and goals', day.plan.length + ' blocks · ' + day.goals.length + ' goals', plan, goals),
+        reviewSection(key, 'past-tasks', 'check', 'Tasks and projects', day.tasks.filter(t => t.doneAt !== null).length + ' of ' + day.tasks.length + ' tasks done',
+          tasksCard(key, day.tasks, refresh), glance)),
+      h('div', { class: 'stack' },
+        reviewSection(key, 'past-notes', 'morning', 'Check-ins, notes and sleep', 'Review this day', notes, sleep),
+        reviewSection(key, 'past-activity', 'reports', 'Time log and activity', duration(day.report.trackedMs) + ' recorded', entriesCard(day, refresh), activity, categoriesCard(day)))),
+    h('div', { class: 'history-timeline' }, timeline),
+  ];
   return [
     head,
     dayStats(day),
-    h('div', { class: 'grid' }, timelineCard(day)),
+    timeline,
     h(
       'div',
       { class: 'grid cols-2', style: { marginTop: '16px' } },
       h('div', { class: 'stack' }, gapsCard(day, refresh), entriesCard(day, refresh)),
-      h(
-        'div',
-        { class: 'stack' },
-        day.plan.length
-          ? planVsActualCard(day, refresh, { title: isToday ? 'Your plan so far' : 'Plan vs what happened', editable: key >= today(), copyFrom })
-          : key >= today()
-            ? planEditor(key, [], refresh, day.entryCategories, { title: isToday ? 'Plan today' : 'Plan this day', copyFrom })
-            : null,
-        moodSummaryCard(day, refresh),
-        learnedCard(key, day.learned),
-        goalsCard(key, day.goals, refresh, { title: isToday ? "Today's goals" : 'Goals', review: true, allowAdd: key >= today() }),
-        projectsGlanceCard(key, projects),
-        sleepCard(day, refresh, { title: isToday ? 'Last night' : 'Sleep' }),
-        tasksCard(key, day.tasks, refresh),
-        multitaskCard(day),
-        screensCard(day),
-        categoriesCard(day),
-      ),
+      h('div', { class: 'stack' }, plan, notes, goals, glance, sleep, tasksCard(key, day.tasks, refresh), activity, categoriesCard(day)),
     ),
   ];
+}
+
+function moveToTomorrow(task, refresh) {
+  if (!eveningCarry || task.day !== today() || !actionable(task)) return null;
+  return h('button', { class: 'btn sm soft tomorrow-action', 'aria-label': 'Move to tomorrow: ' + task.text,
+    onclick: oneAtATime(async () => {
+      try {
+        await api('/tasks/' + task.id + '/schedule', { method: 'POST', body: { from: task.day, to: shiftDay(task.day, 1) } });
+        if (isPriority(task)) savePriority(null);
+        await refresh();
+        say('Moved to tomorrow. The original stays in your history.');
+      } catch (e) { handle(e); }
+    }),
+  }, icon('plan'), 'Tomorrow');
+}
+
+// Keep expanded sections through a save, scoped to this date and tab.
+function reviewSection(day, id, symbol, title, subtitle, ...items) {
+  const section = fold(h('span', { class: 'section-label' }, icon(symbol),
+    h('span', {}, title, h('small', {}, subtitle)), icon('right')), ...items);
+  if (!section) return null;
+  const key = 'review:' + day + ':' + id;
+  section.classList.add('today-section');
+  section.open = Boolean(drafts.get(key));
+  section.ontoggle = () => {
+    if (section.isConnected) drafts.write(key, section.open || null);
+  };
+  return section;
 }
 
 async function eveningPage(date) {
@@ -1669,10 +3059,29 @@ async function eveningPage(date) {
   const next = shiftDay(key, 1);
   // Planning the next day: tonight for tomorrow, or this morning for today if last night's log was skipped.
   const planNext = next >= today();
-  const [day, { projects }, nextPlan] = await Promise.all([api(`/day?date=${key}`), api(`/projects?date=${key}`), planNext ? api(`/plan?date=${next}`) : null]);
+  const [day, { projects }, nextPlan] = await Promise.all([api(`/day?date=${key}&pending=1`), api(`/projects?date=${key}`), planNext ? api(`/plan?date=${next}`) : null]);
   const refresh = () => render();
   const done = day.tasks.filter((t) => t.doneAt !== null).length;
   const activeProjects = projects.filter((p) => p.status === 'active');
+  const progress = h('span', { 'aria-live': 'polite' });
+  const projectCount = h('span');
+  const projectReview = eveningProjectsCard(key, activeProjects, (n) => {
+    progress.textContent = ` ${n} of ${activeProjects.length} ${activeProjects.length === 1 ? 'project' : 'projects'} reviewed.`;
+    projectCount.textContent = n === activeProjects.length ? 'All reviewed' : (activeProjects.length - n) + ' left to review';
+  });
+  const openGoals = day.goals.filter((g) => g.result === null);
+  const rated = day.checkins.some((c) => c.part === 'evening' && c.energy && c.mood);
+  const review = checkinCard(key, 'evening', day.checkins, refresh, { withNote: true, notePrompt: 'What affected your day, good or bad? (optional)' });
+  const goalReview = (goals) => goals.length ? goalsCard(key, goals, refresh, { title: 'How did your goals go?', review: true, allowAdd: false, tasks: day.tasks }) : null;
+  const finish = () => h('button', { class: 'btn primary', onclick: oneAtATime(async () => {
+    const results = await Promise.all([...main.querySelectorAll('.note-editor')].map(editor => editor.flush()));
+    if (results.every(Boolean)) closeOr('#today');
+    else say('A note is still unsaved. Please try again.', true);
+  }) }, icon('check'), 'Finish my day');
+  const taskCount = h('span', { 'data-open-count': '' }, day.tasks.filter(actionable).length + ' open');
+  const eveningTasks = tasksCard(key, day.tasks, refresh, {
+    title: 'Tasks', groupDone: true, extra: task => moveToTomorrow(task, refresh),
+  });
   setTopnav(key, '#evening');
   return [
     h(
@@ -1683,12 +3092,14 @@ async function eveningPage(date) {
         'p',
         {},
         `You were active on the PC for ${duration(day.activeMs)}, ${duration(day.focusMs)} of it focused.`,
-        day.tasks.length ? ` You finished ${done} of ${day.tasks.length} tasks.` : '',
-        activeProjects.length ? ` Say what you did on your ${activeProjects.length === 1 ? 'project' : `${activeProjects.length} projects`}.` : '',
-        day.gaps.length ? ` ${day.gaps.length} stretch${day.gaps.length === 1 ? '' : 'es'} (${duration(day.gapMs)}) aren't accounted for yet: tell رقيب what you were doing.` : ' Every stretch of the day is accounted for.',
-        day.planComparison.share !== null ? ` ${Math.round(day.planComparison.share * 100)}% of the planned time went as planned.` : '',
-        planNext ? (nextPlan.blocks.length ? ` ${next === today() ? 'Today' : 'Tomorrow'} has ${nextPlan.blocks.length} block${nextPlan.blocks.length === 1 ? '' : 's'} planned.` : ` Then plan ${next === today() ? 'today' : 'tomorrow'}.`) : '',
+        h('span', { 'data-task-summary': '' }, day.tasks.length ? ` You finished ${done} of ${day.tasks.length} tasks.` : ''),
+        progress,
+        day.gaps.length ? ` ${duration(day.gapMs)} still unlogged.` : ' All time accounted for.',
       ),
+      h('div', { class: 'row daily-shortcuts' },
+        finish(),
+        key === today() ? h('button', { class: 'btn', onclick: () => taskDialog(null, next) }, icon('plus'), 'First step for tomorrow') : null,
+        h('a', { class: 'btn ghost', href: '#today' }, 'Finish later')),
     ),
     h(
       'div',
@@ -1696,52 +3107,53 @@ async function eveningPage(date) {
       h(
         'div',
         { class: 'stack' },
-        checkinCard(key, 'evening', day.checkins, refresh, { withNote: true, notePrompt: 'What affected your day, good or bad? (optional)' }),
-        learnedCard(key, day.learned),
-        day.plan.length ? planVsActualCard(day, refresh, { title: 'Your plan vs what happened' }) : null,
-        gapsCard(day, refresh, { title: 'Fill in the gaps' }),
-        entriesCard(day, refresh),
+        day.gaps.length || lastGap?.date === key ? reviewSection(key, 'gaps', 'today', 'Time to log',
+          day.gaps.length ? day.gaps.length + (day.gaps.length === 1 ? ' gap · ' : ' gaps · ') + duration(day.gapMs) : 'All accounted for', gapsCard(day, refresh)) : privateTimeList(day, refresh),
+        reviewSection(key, 'tasks', 'check', 'Tasks', taskCount, eveningTasks),
+        reviewSection(key, 'goals', 'plan', 'Goals', openGoals.length ? openGoals.length + ' to review' : 'All reviewed',
+          goalReview(openGoals), fold('Saved answers', goalReview(day.goals.filter(g => g.result !== null)))),
+        reviewSection(key, 'projects', 'projects', 'Projects', projectCount, projectReview),
+        quickNotesCard(day, true),
       ),
       h(
         'div',
         { class: 'stack' },
-        eveningProjectsCard(key, projects),
-        goalsCard(key, day.goals, refresh, { title: 'How did your goals go?', review: true, allowAdd: false }),
-        tasksCard(key, day.tasks, refresh, { title: "Today's tasks" }),
-        multitaskCard(day),
+        rated ? reviewSection(key, 'feelings', 'evening', 'Evening check-in', 'Saved · Edit ratings or note', review) : review,
+        reviewSection(key, 'notes', 'reports', 'Reflect on the day', 'Notes, activity and plan review',
+          learnedCard(key, day.learned), entriesCard(day, refresh),
+          day.plan.length ? planVsActualCard(day, refresh, { title: 'Your plan vs what happened' }) : null, multitaskCard(day)),
       ),
     ),
-    h('div', { class: 'grid', style: { marginTop: '16px' } }, timelineCard(day)),
+    h('div', { style: { marginTop: '16px' } }, fold('See the timeline', timelineCard(day))),
     planNext
       ? h('div', { class: 'grid', style: { marginTop: '16px' } },
-          planEditor(next, nextPlan.blocks, refresh, day.entryCategories, {
+          reviewSection(key, 'tomorrow', 'plan', next === today() ? 'Plan today' : 'Plan tomorrow',
+            longDate(next) + ' · ' + nextPlan.blocks.length + ' planned blocks', planEditor(next, nextPlan.blocks, refresh, day.entryCategories, {
             title: next === today() ? 'Plan today' : `Plan tomorrow, ${longDate(next)}`,
             note: nextPlan.blocks.length ? undefined : 'A few minutes now, so the morning starts with a plan',
             copyFrom: { day: key, count: day.plan.length, label: next === today() ? "yesterday's plan" : "today's plan" },
-          }))
+          })))
       : null,
-    h(
-      'div',
-      { class: 'footer-actions' },
-      new Date(parseDay(key)).getDay() === 0 ? h('a', { class: 'btn big', href: `#week/${key}` }, 'Review the week') : null,
-      h('button', { class: 'btn primary big', onclick: () => closeOr('#today') }, icon('check'), 'Done for today'),
-    ),
+    new Date(parseDay(key)).getDay() === 0 ? h('div', { class: 'footer-actions' },
+      h('a', { class: 'btn big', href: `#week/${key}` }, 'Review the week')) : null,
   ];
 }
 
 async function morningPage() {
   const key = today();
   const yesterday = shiftDay(key, -1);
-  const [day, past, { projects }, { projects: pastProjects }] = await Promise.all([
+  const [day, past, { projects }, { projects: pastProjects }, later] = await Promise.all([
     api(`/day?date=${key}`),
     api(`/day?date=${yesterday}`),
     api(`/projects?date=${key}`),
     api(`/projects?date=${yesterday}`),
+    api('/tasks/later'),
   ]);
   const refresh = () => render();
-  const unfinished = past.tasks.filter((t) => t.doneAt === null && !day.tasks.some((n) => n.text === t.text));
+  const unfinished = past.tasks.filter((t) => t.doneAt === null && !t.forwarded && !t.later && !day.tasks.some((n) => n.text === t.text));
   const hour = new Date().getHours();
-  const greeting = hour < 12 ? 'Good morning' : hour < 18 ? 'Good afternoon' : 'Good evening';
+  const returning = day.lastCheckin && day.lastCheckin <= shiftDay(key, -4) && !day.checkins.length;
+  const greeting = returning ? 'Welcome back' : hour < 12 ? 'Good morning' : hour < 18 ? 'Good afternoon' : 'Good evening';
   const r = past.report;
   const pastDone = past.tasks.filter((t) => t.doneAt !== null).length;
 
@@ -1772,14 +3184,31 @@ async function morningPage() {
   );
 
   // Unfinished tasks from yesterday, each with its own Bring over, plus one for all of them.
-  const bringOne = async (task) => {
+  const schedule = async (task, choice, dialog, error) => {
     try {
-      await api('/tasks', { method: 'POST', body: { day: key, text: task.text } });
-      say(`Brought over: ${task.text}`);
+      await api('/tasks/' + task.id + '/schedule', { method: 'POST', body: { from: task.day, ...choice } });
+      dialog?.close();
+      say(choice.later ? 'Saved for later' : choice.to === key ? 'Added to today' : 'Scheduled for ' + shortDay(choice.to));
       await refresh();
-    } catch (error) {
-      handle(error);
-    }
+    } catch (e) { if (error && !(e instanceof SignedOut)) error.textContent = e.message; else handle(e); }
+  };
+  const pickDay = (task, smaller = false) => {
+    const when = h('input', { type: 'date', min: key, value: smaller ? key : shiftDay(key, 1) });
+    const title = h('input', { type: 'text', maxlength: 300, dir: 'auto', value: task.text });
+    const error = h('p', { class: 'capture-error', role: 'alert' });
+    const dialog = h('dialog', { class: 'task-dialog templates', 'aria-label': 'Schedule task' },
+      h('div', { class: 'stack' },
+        h('h2', {}, smaller ? 'Choose a smaller step' : 'Schedule task'),
+        h('label', { class: 'field' }, h('span', {}, 'Next step'), title),
+        h('p', { class: 'hint' }, 'The original task and its note stay in your history.'),
+        h('label', { class: 'field' }, h('span', {}, 'Day'), when), error,
+        h('div', { class: 'capture-actions' },
+          h('button', { class: 'btn', onclick: () => dialog.close() }, 'Cancel'),
+          h('button', { class: 'btn primary', onclick: oneAtATime(() => schedule(task, { to: when.value, title: title.value.trim() }, dialog, error)) }, 'Schedule'))));
+    dialog.onclose = () => dialog.remove();
+    document.body.append(dialog);
+    dialog.showModal();
+    if (smaller) title.select();
   };
   const bringAll = async () => {
     try {
@@ -1790,16 +3219,18 @@ async function morningPage() {
       handle(error);
     }
   };
+  const carryRows = (items) => h('ul', { class: 'list carry-list' }, items.map((t) =>
+    h('li', {}, taskLabel(t),
+      h('div', { class: 'row' },
+        h('button', { class: 'btn soft sm', onclick: oneAtATime(() => schedule(t, { to: key })) }, 'Today'),
+        h('button', { class: 'btn sm', onclick: () => pickDay(t) }, 'Schedule'),
+        !t.later ? h('button', { class: 'btn ghost sm', onclick: oneAtATime(() => schedule(t, { later: true })) }, 'Leave for later') : null,
+        t.moves >= 2 ? h('button', { class: 'btn ghost sm', onclick: () => pickDay(t, true) }, 'Break it down') : null))));
   const carry = unfinished.length
     ? card(
         'Left from yesterday',
         'Bring over what still matters',
-        h('ul', { class: 'list' }, unfinished.map((t) =>
-          h('li', { class: 'task' },
-            h('span', { class: 'grow text', dir: 'auto' }, t.text),
-            h('button', { class: 'btn soft sm', onclick: () => bringOne(t) }, icon('arrowin'), 'Bring over'),
-          ),
-        )),
+        carryRows(unfinished),
         unfinished.length > 1 ? h('div', { class: 'row', style: { marginTop: '10px' } }, h('button', { class: 'btn sm', onclick: bringAll }, 'Bring all over')) : null,
       )
     : null;
@@ -1810,6 +3241,17 @@ async function morningPage() {
   const openGoals = past.goals.filter((g) => g.result === null);
   const openProjects = (pastProjects ?? []).filter((p) => p.status === 'active' && !answeredToday(p));
   const yesterdayOpen = noEvening || openGoals.length || openProjects.length;
+  const focus = currentFocus(day, priority);
+  const first = focus.active ?? focus.next;
+  const fixed = focus.nextFixed;
+  const priorityLine = h('p', { class: 'morning-priority', 'data-priority': true, 'aria-live': 'polite' });
+  priorityLine.refreshPriority = () => {
+    const { task, pinned } = currentFocus(day, priority);
+    priorityLine.hidden = !task;
+    if (task) priorityLine.replaceChildren(pinned ? 'Main priority · ' : 'Next task · ',
+      h('strong', { dir: 'auto' }, task.text), task.resumeNote ? ' · ' + task.resumeNote : '');
+  };
+  priorityLine.refreshPriority();
   // These cards sit at the top of the left column with the rest, so a column never
   // stands empty next to a long card.
   const finishYesterday = yesterdayOpen
@@ -1826,18 +3268,28 @@ async function morningPage() {
       'section',
       { class: 'card hero dawn', style: { marginBottom: '16px' } },
       h('h1', {}, greeting),
-      h('p', {}, `${longDate(key)}. Here's how yesterday went, and room to plan today.`),
+      returning ? h('p', {}, 'Your last check-in was on ', h('a', { href: '#today/' + day.lastCheckin }, longDate(day.lastCheckin)),
+        '. You can start today without filling in the days you missed.') : null,
+      h('p', {}, longDate(key), first ? ` · ${focus.active ? 'Now' : 'Next'} at ${clock(first.start)} · ${first.label}${first.fixed ? ' · Fixed' : ''}` : ' · No upcoming blocks'),
+      fixed && fixed !== first ? h('p', {}, 'Next fixed commitment · ', clock(fixed.start), ' · ', h('bdi', {}, fixed.label)) : null,
+      priorityLine,
+      h('div', { class: 'row daily-shortcuts' },
+        h('a', { class: 'btn primary', href: '#today' }, returning ? 'Start fresh today' : day.plan.length ? "Use today's plan" : 'Start my day'),
+        hasTemplates ? h('button', { class: 'btn', onclick: () => templateDialog(key, day.plan, refresh) }, 'Day templates') : null),
     ),
-    yesterdayOpen
-      ? h('div', { class: 'callout', style: { marginBottom: '16px' } }, `Last night's log is still open. A minute on ${longDate(yesterday)} while you remember it (on the left):`)
-      : null,
     new Date(parseDay(key)).getDay() === 1
       ? h('div', { class: 'callout', style: { marginBottom: '16px' } }, 'A new week. ', h('a', { href: `#week/${shiftDay(key, -7)}` }, 'Look back on last week'), ' before you plan this one.')
       : null,
     h(
       'div',
-      { class: 'grid cols-2' },
-      h('div', { class: 'stack' }, ...finishYesterday, sleepCard(day, refresh), yesterdayCard),
+      { class: 'grid cols-2 morning-layout' },
+      h('div', { class: 'stack' },
+        tasksCard(key, day.tasks, refresh, { title: "Today's tasks", note: 'Pin your priority', extra: pinTask, groupDone: true }),
+        reviewSection(key, 'morning-projects', 'projects', 'Projects and targets', 'Choose a target for today',
+          projectsGlanceCard(key, projects, { title: 'Your projects', morning: true })),
+        carry ? reviewSection(key, 'carry', 'today', 'Left from yesterday', unfinished.length + ' unfinished', carry) : null,
+        later.length ? fold('Saved for later · ' + later.length, carryRows(later)) : null,
+        fold(yesterdayOpen ? 'Yesterday · finish your review' : 'Yesterday in detail', ...finishYesterday, yesterdayCard)),
       h(
         'div',
         { class: 'stack' },
@@ -1845,16 +3297,14 @@ async function morningPage() {
           withNote: true,
           notePrompt: "How's your mood this morning, and what's on your mind?",
         }),
-        planEditor(key, day.plan, refresh, day.entryCategories, {
+        fold('Sleep', sleepCard(day, refresh)),
+        fold(day.plan.length ? `Edit your plan · ${day.plan.length} blocks` : 'Plan your day', planEditor(key, day.plan, refresh, day.entryCategories, {
           title: 'Plan your day',
           note: day.plan.length ? 'Your plan for today. Change anything that’s moved since you made it.' : 'What you’ll do today, and when',
           copyFrom: { day: yesterday, count: past.plan.length, label: "yesterday's plan" },
           outcomes: day.planComparison.blocks,
-        }),
-        goalsCard(key, day.goals, refresh, { title: 'Your goals for today' }),
-        projectsGlanceCard(key, projects, { title: 'Your projects', morning: true }),
-        tasksCard(key, day.tasks, refresh, { title: "Today's tasks", note: 'What would make today a good day?' }),
-        carry,
+        })),
+        goalsCard(key, day.goals, refresh, { title: 'Your goals for today', tasks: day.tasks }),
       ),
     ),
     h(
@@ -1883,22 +3333,30 @@ async function backPage(arg) {
     'div',
     { class: 'back-head' },
     h('h1', {}, 'Welcome back'),
-    h('p', {}, `You were away ${span(away.start, away.end)} (${duration(away.end - away.start)}). What were you doing?`),
+    open.length ? h('p', {}, 'What were you doing during the gaps below?') : null,
   );
-  if (open.length === 0) {
+  const undo = keys.includes(lastGap?.date) && lastGap.start < away.end + 60000 && lastGap.end > away.start - 60000
+    ? gapUndo({ date: lastGap.date }, refresh) : null;
+  if (open.length === 0 && !undo) {
     setTimeout(() => closeOr('#today'), 1500);
-    return [head, card('All logged', null, h('p', { class: 'hint' }, "That's all accounted for. Closing…"))];
+    return [head, card('No gaps left', null, h('p', { class: 'hint' }, "That's all accounted for. Closing…"))];
   }
   const categories = days[0].entryCategories;
+  const resume = currentFocus(days.at(-1), priority).task;
   return [
     head,
+    undo,
+    !open.length ? h('p', { class: 'hint' }, 'All time accounted for.') : null,
+    resume?.resumeNote ? card('Resume here', null, h('strong', { dir: 'auto' }, resume.text),
+      h('p', { class: 'resume-line', dir: 'auto' }, resume.resumeNote)) : null,
     h('datalist', { id: 'life-labels' }, QUICK.map(([text]) => h('option', { value: text }))),
     open.map(({ day, gap }) => gapCard(day, gap, refresh, categories)),
+    open.length ? breakPauseControl(days.at(-1), true) : null,
     h(
       'div',
       { class: 'footer-actions' },
       h('a', { class: 'btn ghost', href: '#today' }, 'Open the day'),
-      h('button', { class: 'btn', onclick: () => closeOr('#today') }, 'Not now'),
+      h('button', { class: 'btn', onclick: () => closeOr('#today') }, open.length ? 'Not now' : 'Done'),
     ),
   ];
 }
@@ -1914,9 +3372,92 @@ const hhmm = (minutes) => {
 function delta(now, before, { format = (v) => duration(Math.abs(v)), moreIsBetter = true, min = 60000 } = {}) {
   if (!now || !before) return null;
   const diff = now.value - before.value;
-  if (Math.abs(diff) < min) return h('span', { class: 'delta' }, '≈ last week');
+  if (Math.abs(diff) < min) return h('span', { class: 'delta', title: 'About the same as last week' }, '≈');
   const good = diff > 0 === moreIsBetter;
   return h('span', { class: `delta ${good ? 'up' : 'down'}`, title: 'Compared with last week' }, `${diff > 0 ? '▲' : '▼'} ${format(diff)}`);
+}
+
+const trialMeasures = { focusMs: 'PC focus', mood: 'Mood', energy: 'Energy', sleepMs: 'Sleep', phoneMs: 'Logged phone time' };
+
+function trialDay(trial, date, refresh, label = shortDay(date)) {
+  const answer = trial.dates[date];
+  const record = oneAtATime(async (value) => {
+    try {
+      await api('/experiments/' + trial.id, { method: 'PATCH', body: { date, answer: answer === value ? null : value } });
+      await refresh();
+    } catch (e) { handle(e); }
+  });
+  return h('div', { class: 'row trial-day' }, h('span', { class: 'grow', dir: 'auto' }, label),
+    date > today() ? h('span', { class: 'hint' }, 'Scheduled') :
+      h('div', { class: 'seg', role: 'group', 'aria-label': label }, ['tried', 'skipped'].map((value) =>
+        h('button', { class: answer === value ? 'on' : '', 'aria-pressed': String(answer === value), onclick: () => record(value) }, cap(value)))));
+}
+
+function trialDialog(week, suggestion, refresh) {
+  const title = h('input', { type: 'text', maxlength: 200, dir: 'auto', value: suggestion.slice(0, 200), placeholder: 'Read before checking messages' });
+  const metric = h('select', {}, Object.entries(trialMeasures).map(([v, label]) => h('option', { value: v }, label)));
+  const error = h('p', { class: 'capture-error', role: 'alert' });
+  const options = Array.from({ length: 7 }, (_, i) => shiftDay(week, i)).filter((d) => d >= today())
+    .map((date, i) => ({ date, box: h('input', { type: 'checkbox', checked: i < 3 }) }));
+  const save = oneAtATime(async () => {
+    const dates = options.filter((o) => o.box.checked).map((o) => o.date);
+    if (!title.value.trim() || !dates.length) { error.textContent = 'Name the change and choose at least one day.'; return; }
+    try {
+      await api('/experiments', { method: 'POST', body: { week, title: title.value, metric: metric.value, dates } });
+      dialog.close();
+      await refresh();
+      say('Experiment scheduled');
+    } catch (e) { error.textContent = e.message; }
+  });
+  const dialog = h('dialog', { class: 'task-dialog templates', 'aria-label': 'Schedule an experiment' },
+    h('div', { class: 'stack' }, h('h2', {}, 'Try one change'),
+      h('label', { class: 'field' }, h('span', {}, 'What will you try?'), title),
+      h('label', { class: 'field' }, h('span', {}, 'Compare with the week before'), metric),
+      h('p', { class: 'hint' }, 'Mark each day Tried or Skipped on Today or Week. Only finished days marked Tried count in the comparison.'),
+      h('div', { class: 'trial-dates' }, options.map(({ date, box }) => h('label', { class: 'template-block' }, box, shortDay(date)))),
+      error, h('div', { class: 'capture-actions' }, h('button', { class: 'btn', onclick: () => dialog.close() }, 'Cancel'),
+        h('button', { class: 'btn primary', onclick: save }, 'Schedule experiment'))));
+  dialog.onclose = () => dialog.remove();
+  document.body.append(dialog);
+  dialog.showModal();
+}
+
+function trialCard(week, suggestion, idea) {
+  const node = h('div', { class: 'grid' });
+  const refresh = async () => {
+    const updated = await api('/week?date=' + week.start);
+    node.replaceWith(trialCard(updated, suggestion, idea));
+  };
+  const trial = week.experiment;
+  const results = week.results;
+  const active = week.start === mondayOf(today());
+  const next = shiftDay(week.start, 7);
+  const targets = [week.start, next].filter((d) => [mondayOf(today()), shiftDay(mondayOf(today()), 7)].includes(d));
+  if (!trial && !targets.length) return null;
+  const remove = (t) => h('button', { class: 'btn ghost sm', onclick: oneAtATime(async () => {
+    if (!confirm('Remove this experiment and its Tried or Skipped answers? Your recorded activity stays intact.')) return;
+    try { await api('/experiments/' + t.id, { method: 'DELETE' }); await refresh(); } catch (e) { handle(e); }
+  }) }, 'Remove experiment');
+  const measure = (v) => v === null ? 'missing' : trial.metric.endsWith('Ms') ? duration(v) : v.toFixed(1) + '/5';
+  const schedule = (monday) => h('button', { class: 'btn soft sm', onclick: () => trialDialog(monday, suggestion(), refresh) },
+    monday === mondayOf(today()) ? 'Try this week' : 'Plan next week');
+  const n = results?.current?.days ?? 0;
+  node.append(card('Weekly experiment', trial ? trialMeasures[trial.metric] : 'Test one change on selected days',
+    trial ? [
+      h('h3', { dir: 'auto' }, trial.title),
+      h('div', { class: 'trial-dates' }, Object.keys(trial.dates).map((d) => trialDay(trial, d, refresh))),
+      h('div', { class: 'change-preview' },
+        n ? h('strong', {}, measure(results.current.value) + ' vs ' + measure(results.previous.value) + ' the week before') : 'Waiting for a matching pair of completed days.',
+        h('p', { class: 'hint' }, `${n} matched · ${results.missing} missing a reading · ${results.unanswered} unanswered · ${Object.values(trial.dates).filter((a) => a === 'skipped').length} skipped`),
+        results.pairs.map((pair) => h('p', { class: 'hint' }, shortDay(pair.day) + ' · ' + measure(pair.current) + ' vs ' + shortDay(pair.baseline) + ' · ' + measure(pair.previous))),
+        h('p', { class: 'hint' }, 'Only completed days marked Tried with readings on both dates count. Other factors can affect the result.')),
+      remove(trial),
+    ] : h('p', {}, idea ? 'Try this for a few days. ' + idea + '.' : 'Choose one small change to try. Compare focus, sleep, mood, energy or phone time on the same weekdays.'),
+    active && week.upcoming ? h('div', { class: 'row trial-day' },
+      h('span', { class: 'grow' }, 'Next week · ', h('bdi', {}, week.upcoming.title), ' · ', Object.keys(week.upcoming.dates).map(shortDay).join(', ')), remove(week.upcoming)) : null,
+    h('div', { class: 'row', style: { marginTop: '8px' } },
+      targets.map((d) => (d === week.start ? trial : week.upcoming) ? null : schedule(d)))));
+  return node;
 }
 
 async function weekPage(date) {
@@ -1945,22 +3486,80 @@ async function weekPage(date) {
     ),
   );
 
-  const stats = h(
-    'div',
-    { class: 'stats' },
-    stat('Focused a day', avg(t.focusMs), [t.focusMs ? `over ${t.focusMs.days} day${t.focusMs.days === 1 ? '' : 's'} ` : null, delta(t.focusMs, p.focusMs)]),
-    stat('Sleep a night', avg(t.sleepMs), [t.sleepMs ? `${t.sleepMs.days} night${t.sleepMs.days === 1 ? '' : 's'} known ` : 'log it on the morning page', delta(t.sleepMs, p.sleepMs, { min: 5 * 60000 })]),
-    stat('Mood', t.mood ? `${rating(t.mood)} ${MOODS[Math.round(t.mood.value) - 1][0]}` : '—', [t.mood ? `${moodWord(t.mood.value)} on average ` : 'no check-ins yet', delta(t.mood, p.mood, { format: (v) => Math.abs(v).toFixed(1), min: 0.2 })]),
-    stat('Energy', t.energy ? `${rating(t.energy)} / 5` : '—', delta(t.energy, p.energy, { format: (v) => Math.abs(v).toFixed(1), min: 0.2 })),
-    stat('Goals met', t.goalsTotal ? `${t.goalsMet}/${t.goalsTotal}` : '—', t.goalsPartly ? `${t.goalsPartly} partly` : null),
-    stat('On the phone a day', avg(t.phoneMs), t.phoneMs ? `${t.phoneMs.days} day${t.phoneMs.days === 1 ? '' : 's'} logged ` : 'log it in the evening'),
-    stat('Tasks done', t.tasksTotal ? `${t.tasksDone}/${t.tasksTotal}` : '—', t.tasksTotal ? `${Math.round((t.tasksDone / t.tasksTotal) * 100)}%` : null),
-  );
+  const stats = h('div', { class: 'stats week-stats' });
+  const moreStats = h('div', { class: 'stats week-stats' });
+  const caption = h('span', { class: 'hint', 'aria-live': 'polite' });
+  const same = h('button', { onclick: () => compare(true) }, 'Same weekdays');
+  const full = h('button', { onclick: () => compare(false) }, 'Full weeks');
+  const comparison = h('div', { class: 'row week-compare' },
+    week.matched ? h('div', { class: 'seg', role: 'group', 'aria-label': 'Compare with last week' }, same, full) : null,
+    caption);
+  function compare(matched) {
+    for (const b of [same, full]) {
+      const selected = b === (matched ? same : full);
+      b.classList.toggle('on', selected);
+      b.setAttribute('aria-pressed', String(selected));
+    }
+    const n = week.matched?.completedDays;
+    const range = n === 1 ? 'Monday' : 'Mon–' + ['Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat', 'Sun'][n - 1];
+    caption.textContent = matched
+      ? n ? range + ' · Averages use completed days with data in both weeks.' : 'No completed days yet. Showing this week so far.'
+      : (thisWeek ? 'This week so far' : 'This week') + ' compared with the full previous week.';
+    const metric = (label, key, format, options) => {
+      const a = matched ? week.matched[key].current : t[key];
+      const b = matched ? week.matched[key].previous : p[key];
+      if (matched && !a) return stat(label, format(t[key]), t[key] ? 'Week so far · no match' : 'No data yet');
+      const unit = key === 'sleepMs' ? 'night' : 'day';
+      const counts = matched ? `${a.days} ${unit}${a.days === 1 ? '' : 's'} each week`
+        : `${a?.days ?? 0} vs ${b?.days ?? 0} ${unit}${b?.days === 1 ? '' : 's'}`;
+      return stat(label, format(a), [
+        h('div', {}, counts),
+        b ? h('div', {}, 'Last week ', h('span', { class: 'prior-value' }, format(b)), delta(a, b, options)) : 'No prior data',
+      ]);
+    };
+    const score = { format: (v) => Math.abs(v).toFixed(1), min: 0.2 };
+    stats.replaceChildren(
+      metric('Focused a day', 'focusMs', avg),
+      metric('Sleep a night', 'sleepMs', avg, { min: 5 * 60000 }),
+      metric('Mood', 'mood', (a) => a ? `${rating(a)} ${MOODS[Math.round(a.value) - 1][0]}` : '—', score),
+      metric('Energy', 'energy', (a) => a ? rating(a) + ' / 5' : '—', score),
+    );
+    moreStats.replaceChildren(
+      metric('On the phone a day', 'phoneMs', avg, { moreIsBetter: false }),
+      stat('Goals met', t.goalsTotal ? `${t.goalsMet}/${t.goalsTotal}` : '—', t.goalsPartly ? `${t.goalsPartly} partly` : null),
+      stat('Tasks done', t.tasksTotal ? `${t.tasksDone}/${t.tasksTotal}` : '—', t.tasksTotal ? `${Math.round((t.tasksDone / t.tasksTotal) * 100)}%` : null),
+      stat('Unlogged time', t.activeMs ? duration(t.gapMs) : '—', 'On days with PC activity'),
+    );
+  }
+  compare(!!week.matched);
 
   const maxFocus = Math.max(1, ...week.days.map((d) => d.focusMs));
+  const compactDays = h('div', { class: 'week-days' },
+    h('div', { class: 'week-line hint' }, ['Day', 'Focused', 'Unlogged'].map((title) => h('span', {}, title))),
+    week.days.map((d) => {
+      const detail = (label, value) => h('div', {}, h('dt', {}, label), h('dd', {}, value));
+      const known = d.past && d.activeMs > 0;
+      return h('details', { class: d.date === today() ? 'today' : '' },
+        h('summary', { class: 'week-line' },
+          h('span', {}, WEEKDAY_SHORT(d.date)),
+          h('span', {}, known ? duration(d.focusMs) : '—'),
+          h('span', {}, known ? duration(d.gapMs) : '—'),
+          h('span', { 'aria-hidden': 'true' }, '›')),
+        h('dl', {},
+          detail('Sleep', d.sleep.night ? duration(d.sleep.totalMs) + (d.sleep.night.source === 'estimated' ? ' ~' : '') : '—'),
+          detail('Mood', d.mood ? moodWord(d.mood) : '—'),
+          detail('Energy', d.energy ? d.energy + '/5' : '—'),
+          detail('Distractions', known || d.distractionMs ? duration(d.distractionMs) : '—'),
+          detail('Phone', d.phoneMs ? duration(d.phoneMs) : '—'),
+          detail('On the PC', known ? duration(d.activeMs) : '—'),
+          detail('Goals met', d.goalsTotal ? d.goalsMet + '/' + d.goalsTotal : '—'),
+          detail('Tasks done', d.tasksTotal ? d.tasksDone + '/' + d.tasksTotal : '—')),
+        h('a', { class: 'btn sm', href: '#today/' + d.date }, 'Open ' + shortDay(d.date)));
+    }));
   const table = card(
     'Day by day',
-    'Click a day to open it',
+    'Select a day for details',
+    compactDays,
     h(
       'div',
       { class: 'table-scroll' },
@@ -1994,7 +3593,11 @@ async function weekPage(date) {
     h('p', { class: 'hint', style: { marginTop: '8px' } }, '~ sleep estimated from the PC; log it on the morning page to make it exact.'),
   );
 
-  const byHour = Array.from({ length: 24 }, (_, i) => week.days.reduce((s, d) => s + (d.focusByHour[i] ?? 0), 0));
+  const pattern = focusPattern(week.days);
+  const { byHour } = pattern;
+  const windowText = pad(pattern.start) + ':00–' + pad(pattern.start + 2) + ':00';
+  const suggestion = pattern.count >= 3 && pattern.best >= 3600000
+    ? 'Reserve 25 minutes for my priority during ' + windowText : '';
   const maxHour = Math.max(1, ...byHour);
   const heat = card(
     'When you focus',
@@ -2018,7 +3621,7 @@ async function weekPage(date) {
 
   const noticed = card(
     'What stood out',
-    null,
+    pattern.days ? pattern.days + (pattern.days === 1 ? ' day' : ' days') + ' with PC activity' : null,
     week.observations.length ? h('ul', { class: 'observations' }, week.observations.map((o) => h('li', {}, o))) : h('p', { class: 'empty' }, 'Not enough yet to say much. Check in each day and it fills up.'),
   );
 
@@ -2056,25 +3659,29 @@ async function weekPage(date) {
       )
     : null;
 
+  const experiment = trialCard(week, () => toChange.value.trim() || suggestion, suggestion);
   return [
     head,
+    h('div', { class: 'grid week-lead' + (experiment ? ' cols-2' : '') }, noticed, experiment),
+    comparison,
     stats,
+    reviewSection(start, 'week-extras', 'reports', 'More weekly totals', 'Phone, goals, tasks and unlogged time', moreStats),
     weekAimsCard(week),
-    h('div', { class: 'grid' }, table),
+    h('div', { class: 'grid', style: { marginTop: '16px' } }, table),
     h(
       'div',
       { class: 'grid cols-2', style: { marginTop: '16px' } },
-      h('div', { class: 'stack' }, noticed, heat, learnedBox, reflect),
+      h('div', { class: 'stack' }, reflect, reviewSection(start, 'hours', 'today', 'Focus and sleep', 'Hourly focus and sleep rhythm', heat, sleepBox), learnedBox),
       h(
         'div',
         { class: 'stack' },
-        sleepBox,
-        card('Where the PC time went', null, bars(week.categories.map((c) => ({ name: c.category, ms: c.ms })), (i) => colorOf(i.name))),
-        card('Biggest distractions', null, bars(week.distractions, () => colorOf('video'))),
+        reviewSection(start, 'usage', 'reports', 'Where the time went', 'PC activity and distractions',
+          card('Where the PC time went', null, bars(week.categories.map((c) => ({ name: c.category, ms: c.ms })), (i) => colorOf(i.name))),
+          card('Biggest distractions', null, bars(week.distractions, () => colorOf('video')))),
         uncategorisedCard(week),
+        reviewSection(start, 'week-projects', 'projects', 'Projects this week', 'Progress across projects', weekProjectsCard(week)),
       ),
     ),
-    weekProjectsCard(week),
   ];
 }
 
@@ -2167,106 +3774,165 @@ function weekProjectsCard(week) {
 const DAY_NAMES = ['S', 'M', 'T', 'W', 'T', 'F', 'S'];
 const DAY_FULL = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
 
-function describeSchedule(s) {
+function describeSchedule(s, showDays = true) {
   const days =
     s.days.length === 0 || s.days.length === 7
       ? 'every day'
       : s.days.join() === '1,2,3,4,5'
         ? 'weekdays'
         : s.days.map((d) => DAY_FULL[d]).join(', ');
-  if (s.type === 'at') return `At ${s.times.join(', ')} · ${days}`;
+  const suffix = showDays ? ` · ${days}` : '';
+  if (s.type === 'at') return `At ${s.times.join(', ')}${suffix}`;
   const every = s.minutes % 60 === 0 ? (s.minutes === 60 ? 'hour' : `${s.minutes / 60} hours`) : s.minutes === 1 ? 'minute' : `${s.minutes} minutes`;
   const window = s.from === '00:00' && s.until === '24:00' ? '' : `, ${s.from}–${s.until}`;
-  return `Every ${every}${window} · ${days}`;
+  return `Every ${every}${window}${suffix}`;
 }
 
-/** existing: a saved reminder to edit, or a preset to start a new one from, or null. */
-function reminderForm(existing, onDone) {
-  const editing = Boolean(existing && existing.id);
-  const state = existing
-    ? structuredClone({ text: existing.text, schedule: existing.schedule })
-    : { text: '', schedule: { type: 'every', minutes: 60, from: '09:00', until: '22:00', days: [] } };
-  const s = state.schedule;
-  if (s.type === 'every') s.times ??= ['09:00'];
-  const box = h('div', { class: 'form-grid' });
+// The reminder module and its PNGs arrived together. A tracker still running an
+// older build can keep serving this page with its original line icon until restart.
+let reminderIcon;
+function reminderBadge(text) {
+  return h('span', { class: 'rem-badge' }, reminderIcon
+    ? h('img', { src: `/ui/${reminderIcon(text)}.png`, alt: '', width: 48, height: 48 })
+    : icon('reminders'));
+}
 
-  const draw = () => {
-    box.replaceChildren();
-    const text = h('input', { type: 'text', value: state.text, placeholder: 'Take your medicine', 'aria-label': 'Reminder text', oninput: (e) => (state.text = e.target.value) });
-    const kind = h(
-      'div',
-      { class: 'seg', role: 'group', 'aria-label': 'Kind of schedule' },
-      h('button', { type: 'button', class: s.type === 'every' ? 'on' : '', onclick: () => { s.type = 'every'; s.minutes ??= 60; s.from ??= '09:00'; s.until ??= '22:00'; draw(); } }, 'Repeat every…'),
-      h('button', { type: 'button', class: s.type === 'at' ? 'on' : '', onclick: () => { s.type = 'at'; s.times ??= ['09:00']; draw(); } }, 'At set times'),
-    );
-    let detail;
-    if (s.type === 'every') {
-      const hours = s.minutes % 60 === 0;
-      const amount = h('input', { type: 'number', min: 1, value: hours ? s.minutes / 60 : s.minutes, style: { width: '80px' }, 'aria-label': 'How often' });
-      const unit = h('select', { 'aria-label': 'Unit' }, h('option', { value: '1' }, 'minutes'), h('option', { value: '60' }, 'hours'));
-      unit.value = hours ? '60' : '1';
-      const sync = () => (s.minutes = Math.round(Number(amount.value) * Number(unit.value)));
-      amount.addEventListener('input', sync);
-      unit.addEventListener('change', sync);
-      const from = h('input', { type: 'time', value: s.from, oninput: (e) => (s.from = e.target.value), 'aria-label': 'From' });
-      const until = h('input', { type: 'time', value: s.until === '24:00' ? '23:59' : s.until, oninput: (e) => (s.until = e.target.value === '23:59' ? '24:00' : e.target.value), 'aria-label': 'Until' });
-      detail = h('div', { class: 'row' }, 'Every', amount, unit, 'between', from, 'and', until);
-    } else {
-      const list = s.times.map((t, i) =>
-        h('span', { class: 'row', style: { gap: '2px' } },
-          h('input', { type: 'time', value: t, oninput: (e) => (s.times[i] = e.target.value), 'aria-label': `Time ${i + 1}` }),
-          s.times.length > 1 ? h('button', { class: 'icon-btn', type: 'button', 'aria-label': 'Remove time', onclick: () => { s.times.splice(i, 1); draw(); } }, '×') : null,
-        ),
-      );
-      detail = h('div', { class: 'row' }, list, h('button', { class: 'btn', type: 'button', onclick: () => { s.times.push('12:00'); draw(); } }, '+ time'));
-    }
-    const days = h(
-      'div',
-      { class: 'days', role: 'group', 'aria-label': 'Days' },
-      DAY_NAMES.map((name, d) =>
-        h('button', {
-          type: 'button',
-          class: s.days.length === 0 || s.days.includes(d) ? 'on' : '',
-          title: DAY_FULL[d],
-          'aria-pressed': String(s.days.length === 0 || s.days.includes(d)),
-          onclick: () => {
-            const set = new Set(s.days.length === 0 ? [0, 1, 2, 3, 4, 5, 6] : s.days);
-            if (set.has(d)) set.delete(d);
-            else set.add(d);
-            s.days = set.size === 7 ? [] : [...set].sort();
-            if (set.size === 0) s.days = [d === 0 ? 1 : 0]; // Never no days at all.
-            draw();
-          },
-        }, name),
-      ),
-    );
-    const save = oneAtATime(async () => {
-      if (!state.text.trim()) {
-        say('Write what to remind you of', true);
-        return;
-      }
-      const schedule = s.type === 'every'
-        ? { type: 'every', minutes: s.minutes, from: s.from, until: s.until, days: s.days }
-        : { type: 'at', times: s.times, days: s.days };
-      try {
-        if (editing) await api(`/reminders/${existing.id}`, { method: 'PATCH', body: { text: state.text.trim(), schedule } });
-        else await api('/reminders', { method: 'POST', body: { text: state.text.trim(), schedule } });
-        say(editing ? 'Reminder saved' : 'Reminder added');
-        onDone();
-      } catch (error) {
-        handle(error);
-      }
-    });
-    box.append(
-      h('label', { class: 'field' }, h('span', {}, 'Remind me to'), text),
-      h('div', { class: 'field' }, h('span', {}, 'When'), kind, detail),
-      h('div', { class: 'field' }, h('span', {}, 'On'), days),
-      h('div', { class: 'row' }, h('button', { class: 'btn primary', onclick: save }, editing ? 'Save' : 'Add reminder'), h('button', { class: 'btn ghost', onclick: onDone }, 'Cancel')),
-    );
-    if (!editing && !state.text) text.focus();
+function reminderEditor(existing) {
+  const editing = Boolean(existing?.id);
+  const s = structuredClone(existing?.schedule ?? { type: 'every', minutes: 60, from: '09:00', until: '22:00', days: [] });
+  const dialog = h('dialog', { class: 'rem-editor', 'aria-labelledby': 'rem-heading', onclose: () => dialog.remove() });
+  const close = () => dialog.close();
+  const text = h('input', { type: 'text', required: true, maxlength: 200, autofocus: true, dir: 'auto',
+    value: existing?.text ?? '', placeholder: 'Take a short walk', 'aria-label': 'Reminder text' });
+  const hours = !s.minutes || s.minutes % 60 === 0;
+  const amount = h('input', { type: 'number', required: true, min: 1, value: hours ? (s.minutes ?? 60) / 60 : s.minutes, 'aria-label': 'How often' });
+  const unit = h('select', { 'aria-label': 'Unit' }, h('option', { value: '1' }, 'minutes'), h('option', { value: '60' }, 'hours'));
+  unit.value = hours ? '60' : '1';
+  const time = (label, value) => h('input', { type: 'time', required: true, value, 'aria-label': label });
+  const from = time('From', s.from ?? '09:00');
+  const until = time('Until', s.until === '24:00' ? '23:59' : s.until ?? '22:00');
+  const field = (label, control) => h('label', { class: 'field' }, h('span', {}, label), control);
+  const interval = h('div', { class: 'rem-interval' },
+    h('div', { class: 'row' }, 'Every', amount, unit),
+    field('From', from), field('Until', until));
+  const times = (s.times ?? ['09:00']).map((t) => time('Time', t));
+  const fixed = h('div', { class: 'row' });
+  const drawTimes = () => {
+    fixed.replaceChildren(...times.map((input, i) => {
+      input.setAttribute('aria-label', `Time ${i + 1}`);
+      return h('div', { class: 'row' }, input, times.length > 1 && h('button', {
+        type: 'button', class: 'icon-btn', 'aria-label': `Remove time ${i + 1}`, onclick: () => {
+          times.splice(i, 1);
+          drawTimes();
+          times[Math.min(i, times.length - 1)].focus();
+        },
+      }, icon('close')));
+    }), h('button', { class: 'btn soft', type: 'button', onclick: () => {
+      times.push(time('Time', '12:00'));
+      drawTimes();
+      times.at(-1).focus();
+    } }, icon('plus'), 'Add time'));
+    updatePreview();
   };
-  draw();
-  return box;
+
+  const message = h('p', { class: 'rem-error', role: 'alert' });
+  const preview = h('div', { class: 'rem-sample' });
+  const updatePreview = () => {
+    unit.options[0].textContent = amount.valueAsNumber === 1 ? 'minute' : 'minutes';
+    unit.options[1].textContent = amount.valueAsNumber === 1 ? 'hour' : 'hours';
+    const title = text.value.trim();
+    const first = s.type === 'every' ? from.value : times.map((t) => t.value).filter(Boolean).sort()[0];
+    preview.replaceChildren(reminderBadge(title), h('div', {},
+      h('b', { dir: 'auto' }, title || 'Your reminder'),
+      h('span', {}, first ? `Scheduled for ${first}` : 'Choose a time')));
+  };
+  const kind = h('div', { class: 'seg', role: 'group', 'aria-label': 'Kind of schedule' });
+  const detail = h('div');
+  const setType = (type) => {
+    s.type = type;
+    for (const button of kind.children) {
+      button.classList.toggle('on', button.value === type);
+      button.setAttribute('aria-pressed', String(button.value === type));
+    }
+    detail.replaceChildren(type === 'every' ? interval : fixed);
+    message.textContent = '';
+    updatePreview();
+  };
+  for (const [type, label] of [['every', 'Repeat interval'], ['at', 'Set times']]) {
+    kind.append(h('button', { type: 'button', value: type, onclick: () => setType(type) }, label));
+  }
+  drawTimes();
+  setType(s.type);
+
+  const selected = new Set(s.days.length ? s.days : DAY_FULL.keys());
+  const days = h('div', { class: 'days', role: 'group', 'aria-label': 'Days' });
+  const resetDays = h('button', { type: 'button', class: 'btn ghost sm', onclick: () => {
+    DAY_FULL.forEach((_, d) => selected.add(d));
+    refreshDays();
+  } }, 'Every day');
+  function refreshDays() {
+    [...days.children].forEach((button, d) => {
+      button.classList.toggle('on', selected.has(d));
+      button.setAttribute('aria-pressed', String(selected.has(d)));
+    });
+    resetDays.disabled = selected.size === 7;
+    message.textContent = '';
+  }
+  DAY_FULL.forEach((name, d) => days.append(h('button', { type: 'button', onclick: () => {
+    if (selected.has(d)) selected.delete(d);
+    else selected.add(d);
+    refreshDays();
+  } }, name)));
+  refreshDays();
+
+  const submit = h('button', { class: 'btn primary', type: 'submit' }, editing ? 'Save changes' : 'Add reminder');
+  const save = oneAtATime(async () => {
+    if (!text.value.trim()) {
+      message.textContent = 'Enter a reminder first.';
+      text.focus();
+      return;
+    }
+    if (!selected.size) {
+      message.textContent = 'Choose at least one day.';
+      return;
+    }
+    const days = selected.size === 7 ? [] : [...selected].sort();
+    const schedule = s.type === 'every'
+      ? { type: 'every', minutes: Number(amount.value) * Number(unit.value), from: from.value, until: until.value === '23:59' ? '24:00' : until.value, days }
+      : { type: 'at', times: times.map((t) => t.value), days };
+    submit.disabled = true;
+    try {
+      await api(editing ? `/reminders/${existing.id}` : '/reminders', {
+        method: editing ? 'PATCH' : 'POST', body: { text: text.value.trim(), schedule },
+      });
+      close();
+      say(editing ? 'Reminder saved' : 'Reminder added');
+      await render();
+    } catch (error) {
+      if (error instanceof SignedOut) { close(); handle(error); }
+      else message.textContent = error.message;
+    } finally {
+      submit.disabled = false;
+    }
+  });
+  dialog.append(
+    h('header', {}, h('h2', { id: 'rem-heading' }, editing ? 'Edit reminder' : 'New reminder'),
+      h('button', { type: 'button', class: 'icon-btn', 'aria-label': 'Close', onclick: close }, icon('close'))),
+    h('form', { onsubmit: (event) => { event.preventDefault(); save(); }, oninput: () => { message.textContent = ''; updatePreview(); } },
+      h('div', { class: 'form-grid' },
+        field('Remind me to', text),
+        h('div', { class: 'field' }, h('span', {}, 'Schedule'), kind, detail),
+        h('div', { class: 'field' }, h('div', { class: 'rem-day-label' }, 'Repeat on', resetDays), days), message),
+      h('aside', { class: 'rem-preview' }, h('h3', {}, 'Notification preview'),
+        h('div', { class: 'rem-popup' },
+          h('div', { class: 'rem-brand' }, document.querySelector('.brand .mark').cloneNode(true), h('span', { lang: 'ar' }, 'رقيب')),
+          preview,
+          h('div', { class: 'rem-delay' }, '10 minutes', icon('down')),
+          h('div', { class: 'rem-sample-actions' }, h('span', {}, 'Snooze'), h('span', {}, 'Done'))),
+        h('p', {}, 'Windows controls the final appearance.')),
+      h('footer', {}, h('button', { class: 'btn ghost', type: 'button', onclick: close }, 'Cancel'), submit)));
+  main.append(dialog);
+  dialog.showModal();
 }
 
 const PRESETS = [
@@ -2276,88 +3942,193 @@ const PRESETS = [
   { text: 'Rest your eyes: look 6 m away for 20 s', schedule: { type: 'every', minutes: 20, from: '09:00', until: '23:00', days: [] } },
 ];
 
+function reminderHistory(fires = []) {
+  if (!fires.length) return null;
+  const done = fires.filter((f) => f.doneAt !== null).length;
+  return h('details', { class: 'rem-history' },
+    h('summary', {}, icon('down'), `${done} of ${fires.length} done today`),
+    h('div', {}, fires.map((fire) => h('span', {}, clock(fire.slot), ' · ',
+      fire.doneAt === null ? 'No response' : `Done at ${clock(fire.doneAt)}`))));
+}
+
+function reminderCard(r, first) {
+  const next = !r.enabled ? 'Paused' : !r.next ? 'No upcoming time'
+    : `${dayKey(r.next) === today() ? '' : DAY_FULL[new Date(r.next).getDay()] + ' '}${clock(r.next)}`;
+  const toggle = h('input', { type: 'checkbox', checked: r.enabled, 'aria-label': `Enable ${r.text}`, onchange: async () => {
+    toggle.disabled = true;
+    try {
+      await api(`/reminders/${r.id}`, { method: 'PATCH', body: { enabled: toggle.checked } });
+      await render();
+    } catch (error) {
+      toggle.checked = r.enabled;
+      toggle.disabled = false;
+      handle(error);
+    }
+  } });
+  const test = oneAtATime(async () => {
+    try {
+      await api(`/reminders/${r.id}/test`, { method: 'POST' });
+      say('Test sent to Windows. Done won’t be recorded.');
+    } catch (error) { handle(error); }
+  });
+  const remove = async () => {
+    if (!confirm(`Delete the reminder "${r.text}"?`)) return;
+    try {
+      await api(`/reminders/${r.id}`, { method: 'DELETE' });
+      await render();
+    } catch (error) { handle(error); }
+  };
+  return h('section', { class: `card reminder${first ? ' upcoming' : ''}${r.enabled ? '' : ' off'}`, 'aria-label': r.text },
+    h('div', { class: 'rem-body' }, reminderBadge(r.text),
+      h('div', {},
+        h('div', { class: 'rem-next' }, r.enabled && r.next && icon('today'), first ? 'Up next · ' : r.next ? 'Next · ' : '', next),
+        h('h2', { dir: 'auto' }, r.text),
+        h('div', { class: 'rem-schedule' }, describeSchedule(r.schedule))),
+      h('label', { class: 'switch', title: r.enabled ? 'Pause reminder' : 'Enable reminder' }, toggle, h('span', { class: 'knob' }))),
+    h('div', { class: 'rem-tools' },
+      reminderHistory(r.today),
+      h('div', { class: 'rem-actions' },
+        h('button', { class: 'btn ghost sm', onclick: test, title: 'Send a test notification to this PC' }, icon('reminders'), 'Test'),
+        h('button', { class: 'btn ghost sm', onclick: () => reminderEditor(r) }, icon('pencil'), 'Edit'),
+        h('button', { class: 'btn ghost sm icon danger', onclick: remove, title: 'Delete reminder', 'aria-label': `Delete ${r.text}` }, icon('trash')))));
+}
+
 async function remindersPage() {
   const reminders = await api('/reminders');
-  const formSlot = h('div');
-  const openForm = (existing) => {
-    formSlot.replaceChildren(card(existing?.id ? 'Edit reminder' : 'New reminder', null, reminderForm(existing, () => render())));
-    formSlot.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+  const snapshot = JSON.stringify(reminders);
+  if (!reminderIcon) {
+    try { ({ reminderIcon } = await import('./reminder.js')); } catch { /* See reminderBadge. */ }
+  }
+  reminders.sort((a, b) => (a.next ?? Infinity) - (b.next ?? Infinity) || Number(b.enabled) - Number(a.enabled));
+  const active = reminders.filter((r) => r.enabled).length;
+  const paused = reminders.length - active;
+  const list = h('div', { class: 'rem-list' }, reminders.length
+    ? reminders.map((r, i) => reminderCard(r, i === 0 && !!r.next))
+    : h('section', { class: 'card rem-empty' }, reminderBadge(''),
+      h('h2', {}, 'No reminders yet'), h('p', {}, 'Choose a quick start or create your own schedule.'),
+      h('button', { class: 'btn soft', onclick: () => reminderEditor() }, icon('plus'), 'Create a reminder')));
+  const presets = h('aside', { class: 'card rem-presets' },
+    h('h2', {}, 'Quick start'),
+    PRESETS.map((p) => h('button', { onclick: () => reminderEditor(p) },
+      reminderBadge(p.text),
+      h('span', {}, h('b', {}, p.text), h('small', {}, describeSchedule(p.schedule, false))),
+      icon('plus'))));
+  const page = h('div', { class: 'rem-page' },
+    h('div', { class: 'page-head' },
+      h('div', {}, h('h1', {}, 'Reminders'), h('p', {}, reminders.length
+        ? `${active} active${paused ? ` · ${paused} paused` : ''}`
+        : 'Get a Windows notification when it’s time.')),
+      h('button', { class: 'btn primary', onclick: () => reminderEditor() }, icon('plus'), 'New reminder')),
+    h('div', { class: 'rem-layout' }, list, presets));
+  // Update after a desktop Done press or a new slot without interrupting edits.
+  const date = today();
+  const busy = () => !page.isConnected || document.hidden || page.querySelector('details[open], :focus-visible, dialog[open]');
+  page.refresh = async () => {
+    if (busy()) return;
+    const fresh = await api('/reminders');
+    if (!busy() && (today() !== date || JSON.stringify(fresh) !== snapshot)) await render();
   };
+  return page;
+}
 
-  const list = reminders.length
-    ? h(
-        'div',
-        { class: 'stack' },
-        reminders.map((r) =>
-          h(
-            'section',
-            { class: `card reminder${r.enabled ? '' : ' off'}` },
-            h('span', { class: 'ic-box' }, icon(/medic|pill|دواء/i.test(r.text) ? 'pill' : /water|drink|ماء/i.test(r.text) ? 'drop' : 'reminders')),
-            h(
-              'div',
-              {},
-              h('div', { class: 'what', dir: 'auto' }, r.text),
-              h('div', { class: 'when' }, describeSchedule(r.schedule)),
-              h('div', { class: 'next' }, r.enabled ? (r.next ? `Next at ${dayKey(r.next) === today() ? clock(r.next) : `${new Date(r.next).toLocaleDateString('en-GB', { weekday: 'short' })} ${clock(r.next)}`}` : 'Nothing more today') : 'Off'),
-            ),
-            h(
-              'div',
-              { class: 'row' },
-              h('button', { class: 'btn ghost sm', onclick: async () => { try { await api(`/reminders/${r.id}/test`, { method: 'POST' }); say('Sent: look for the notification'); } catch (error) { handle(error); } } }, 'Test'),
-              h('button', { class: 'btn ghost sm', onclick: () => openForm(r) }, 'Edit'),
-              h('button', {
-                class: 'btn ghost sm danger',
-                onclick: async () => {
-                  if (!confirm(`Delete the reminder "${r.text}"?`)) return;
-                  try {
-                    await api(`/reminders/${r.id}`, { method: 'DELETE' });
-                    await render();
-                  } catch (error) {
-                    handle(error);
-                  }
-                },
-              }, 'Delete'),
-            ),
-            h('label', { class: 'switch', title: r.enabled ? 'On' : 'Off' },
-              h('input', {
-                type: 'checkbox',
-                checked: r.enabled,
-                'aria-label': `${r.text}: ${r.enabled ? 'on' : 'off'}`,
-                onchange: async (e) => {
-                  try {
-                    await api(`/reminders/${r.id}`, { method: 'PATCH', body: { enabled: e.target.checked } });
-                    await render();
-                  } catch (error) {
-                    handle(error);
-                  }
-                },
-              }),
-              h('span', { class: 'knob' }),
-            ),
-          ),
-        ),
-      )
-    : card('No reminders yet', null, h('p', { class: 'hint' }, 'Start from one of these, or add your own.'));
+const serviceNames = { gym: 'Gym sync', fitbit: 'Fitbit', orders: 'Phone orders' };
+const whenSynced = (ms) => (dayKey(ms) === today() ? 'Today' : shortDay(dayKey(ms))) + ' at ' + clock(ms);
+function recordingLabel(p) {
+  if (p.until) return 'Paused until ' + (dayKey(p.until) === today() ? clock(p.until) : whenSynced(p.until));
+  return ({ recording: 'Recording', locked: 'PC locked', error: 'Recording error', demo: 'Demo' })[p.recording] ?? 'Status unavailable';
+}
 
-  const presets = h(
-    'div',
-    { class: 'chips', style: { marginTop: '8px' } },
-    PRESETS.map((p) => h('button', { class: 'chip', onclick: () => openForm(structuredClone(p)) }, p.text)),
-  );
+let privacyVersion = 0;
+function showPrivacy(p) {
+  const pill = document.querySelector('.topbar .status');
+  pill.dataset.mode = p.recording;
+  document.getElementById('recording').textContent = recordingLabel(p);
+  const connected = p.services.filter((s) => s.enabled).map((s) => serviceNames[s.name]);
+  if (p.phone === 'On') connected.push('Phone access');
+  const issues = p.services.some((s) => s.problem || (s.enabled && s.history && s.history.result !== 'ok'));
+  document.querySelector('[data-foot] span').textContent = p.recording === 'demo' ? 'Demo · No recording or sync'
+    : p.recording === 'unknown' ? 'Status unavailable' : issues ? 'Check sync status' : connected.join(' · ') || 'No active connections';
+  const panel = document.getElementById('privacy-panel');
+  if (panel && !panel.contains(document.activeElement)) panel.replaceWith(privacyPanel(p));
+}
 
-  return [
-    h('div', { class: 'page-head' }, h('div', {}, h('h1', {}, 'Reminders'), h('p', {}, 'رقيب pings you with a notification. Snooze it, or press Done.')), h('button', { class: 'btn primary', onclick: () => openForm(null) }, icon('plus'), 'New reminder')),
-    list,
-    h('div', { style: { margin: '16px 0' } }, h('h3', {}, 'Quick start'), presets),
-    formSlot,
-  ];
+async function checkPrivacy() {
+  const version = ++privacyVersion;
+  try {
+    const p = await api('/privacy');
+    if (version === privacyVersion) showPrivacy(p);
+    return p;
+  } catch (error) {
+    if (error instanceof SignedOut) throw error;
+    const fallback = { recording: demoTabs ? 'demo' : 'unknown', services: [] };
+    if (version === privacyVersion) showPrivacy(fallback);
+    return fallback;
+  }
+}
+
+function privacyPanel(p) {
+  const change = async (body) => {
+    if (body.service === 'orders' && body.enabled && !confirm('Resume unattended Claude Code orders from the phone, including queued requests?')) return;
+    const panel = document.getElementById('privacy-panel');
+    const buttons = panel.querySelectorAll('button');
+    for (const b of buttons) b.disabled = true;
+    try {
+      const next = await api('/privacy', { method: 'PUT', body });
+      privacyVersion++;
+      panel.replaceWith(privacyPanel(next));
+      showPrivacy(next);
+      say('Privacy controls updated');
+    } catch (error) {
+      for (const b of buttons) b.disabled = false;
+      handle(error);
+    }
+  };
+  const demo = p.recording === 'demo';
+  const descriptions = {
+    gym: 'Syncs workouts, plans, weigh-ins and notes at 11:55 PM local time or after wake. Imports rides and phone app sessions every 30 minutes.',
+    fitbit: 'Reads band activity, sleep and heart data from Google Health.',
+    orders: 'Claude Code processes requests unattended on this PC and sends replies back through the gym service.',
+  };
+  const controls = p.editable ? h('div', { class: 'row' },
+    p.until ? h('button', { class: 'btn primary sm', onclick: () => change({ service: 'recording', minutes: 0 }) }, 'Resume recording')
+      : [15, 60, 120].map((minutes) => h('button', { class: 'btn sm', onclick: () => change({ service: 'recording', minutes }) },
+        'Pause ' + (minutes === 15 ? '15 min' : minutes / 60 + 'h')))) : null;
+  const rows = demo ? Object.keys(descriptions).map((name) => ({ name })) : p.services;
+  const result = card('Recording & connections', recordingLabel(p),
+    h('p', { class: 'hint' }, demo ? 'Fictional profile. Recording, phone access and external connections are off.'
+      : p.recording === 'unknown' ? 'Could not check the tracker. Reconnect to see the latest status.'
+      : 'Pausing stops PC activity recording. Enabled sync, reminders, orders, backups and phone access continue.'),
+    controls,
+    h('ul', { class: 'list connection-list' },
+      h('li', {}, h('div', { class: 'grow' }, h('strong', {}, 'Phone access'), h('p', { class: 'hint' }, 'Paired phones can open your tracker over local Wi-Fi.')),
+        h('span', { class: 'badge' }, p.phone ?? (demo ? 'Off' : 'Unknown'))),
+      rows.map((s) => {
+        const history = s.history;
+        const problem = s.problem || (s.enabled && history && history.result !== 'ok');
+        const state = demo ? 'Off' : s.problem ? 'Check setup' : !s.configured ? (s.name === 'orders' ? 'Off' : 'Not connected')
+          : !s.enabled ? 'Off' : s.busy ? 'Running' : problem ? (history.result === 'partial' ? 'Incomplete' : 'Failed') : 'On';
+        return h('li', {},
+          h('div', { class: 'grow' },
+            h('strong', {}, serviceNames[s.name]), s.destination ? h('span', { class: 'hint' }, ' · ' + s.destination) : null,
+            h('p', { class: 'hint' }, descriptions[s.name]),
+            s.configured ? h('small', {}, history?.success ? 'Last successful check · ' + whenSynced(history.success) : 'No successful check recorded',
+              problem && history ? ' · Last attempt ' + whenSynced(history.at) : '', !s.enabled && s.busy ? ' · Finishing current request' : '') : null,
+            !demo && s.name === 'orders' && !s.configured ? h('small', {}, 'Requires explicit opt-in in gym-sync.json on the PC.') : null),
+          h('span', { class: 'badge' + (problem ? ' danger' : '') }, state),
+          p.editable && s.configured ? h('button', { class: 'btn sm', 'aria-label': (s.enabled ? 'Turn off ' : 'Turn on ') + serviceNames[s.name],
+            onclick: () => change({ service: s.name, enabled: !s.enabled }) }, s.enabled ? 'Turn off' : 'Turn on') : null);
+      })),
+    !demo && p.editable ? h('p', { class: 'hint' }, 'These switches control background jobs. Current requests can finish. Manual command-line sync is separate.') : null);
+  result.id = 'privacy-panel';
+  return result;
 }
 
 async function settingsPage() {
-  const [s, phone] = await Promise.all([api('/settings'), phoneCard()]);
+  const [s, phone, privacy] = await Promise.all([api('/settings'), phoneCard(), checkPrivacy()]);
   const save = async (change, message = 'Saved') => {
     try {
       await api('/settings', { method: 'PUT', body: change });
+      if (change.evening) eveningSettings = { ...eveningSettings, ...change.evening };
       say(message);
     } catch (error) {
       handle(error);
@@ -2370,12 +4141,7 @@ async function settingsPage() {
 
   return [
     h('div', { class: 'page-head' }, h('div', {}, h('h1', {}, 'Settings'), h('p', {}, 'Changes apply straight away.'))),
-    h(
-      'section',
-      { class: 'privacy' },
-      h('span', { class: 'ic-box' }, icon('shield')),
-      h('div', {}, h('h2', {}, 'Everything stays on this PC.'), h('p', {}, 'رقيب has no account and no server. Your day is kept in its own folder on this computer, and nothing is sent anywhere', onPhone ? '; this phone only shows what the PC keeps.' : '.')),
-    ),
+    privacyPanel(privacy),
     h(
       'div',
       { class: 'stack' },
@@ -2504,7 +4270,6 @@ const amountText = (n, unit) => (unit ? `${n} ${unit}` : String(n));
 const pct = (f) => `${Math.round(f * 100)}%`;
 const daysFrom = (a, b) => Math.round((parseDay(b) - parseDay(a)) / 86_400_000);
 const shortDay = (key) => new Date(parseDay(key)).toLocaleDateString('en-GB', { weekday: 'short', day: 'numeric', month: 'short' });
-const answeredToday = (p) => Boolean(p.today?.note || p.today?.skipped || p.subtasks.some((s) => s.doneToday !== 0));
 const planText = (s) => (s.plan.ahead === 0 ? 'on plan' : s.plan.ahead > 0 ? `${amountText(s.plan.ahead, s.unit)} ahead of plan` : `${amountText(-s.plan.ahead, s.unit)} behind plan`);
 // Which tab each project was last showing, so redraws keep it and a new one starts on its sub-tasks.
 const projectTabs = new Map();
@@ -2569,17 +4334,114 @@ function colorPicker(current, onPick) {
 
 // The list ---------------------------------------------------------------------
 
+function revealTask(row) {
+  row.closest('.today-actions')?.showTasks();
+  const section = row.closest('.today-section');
+  if (section) section.open = true;
+  const completed = row.closest('.today-finished');
+  if (completed) completed.open = true;
+  row.tabIndex = -1;
+  row.focus({ preventScroll: true });
+  row.scrollIntoView({ block: 'center' });
+}
+
+function targetTaskAction(p, s, date, planDay = null) {
+  if (!p.taskLinks || p.status !== 'active' || date < today()) return null;
+  const suggestion = targetTaskSuggestion(s, planDay?.target ?? s.todayTarget, planDay?.done ?? s.doneToday);
+  const links = p.taskLinks.filter((link) => link.subtaskId === s.id && link.day === date);
+  if (!links.length && (!suggestion || (suggestion.target === null && date !== today()))) return null;
+  const button = h('button', { type: 'button', class: 'btn sm soft target-task' });
+  const actions = h('span', { class: 'target-actions' }, button);
+  const linkedTask = () => targetTaskLink(links, priority);
+  const draw = () => {
+    const linked = links.length > 0;
+    const action = linked ? 'View task' : 'Add task';
+    button.setAttribute('aria-label', action + ' for ' + s.title + ' · ' + shortDay(date));
+    button.title = action + ' · ' + s.title;
+    button.replaceChildren(icon(linked ? 'link' : 'plus'), action);
+    actions.querySelector('.pin')?.remove();
+    if (linked && !planDay) {
+      const pin = priorityButton(linkedTask, 'Target · ' + s.title);
+      if (pin) actions.append(pin);
+    }
+  };
+  button.taskChanged = (task) => {
+    if (task.day !== date) return;
+    const index = links.findIndex((link) => link.id === task.id);
+    if (task.target?.subtaskId === s.id) {
+      if (index < 0) links.push(task);
+      else links[index] = task;
+    } else if (index >= 0) links.splice(index, 1);
+    else return;
+    if (!links.length && !suggestion) actions.remove();
+    else draw();
+  };
+  draw();
+  button.onclick = oneAtATime(async () => {
+    if (links.length) {
+      const kind = 'task-' + linkedTask().id;
+      const row = main.querySelector('[data-source="' + kind + '"]');
+      if (row) return revealTask(row);
+      const hash = '#today/' + date;
+      noteJump = { hash, kind };
+      if (location.hash === hash) await render();
+      else location.hash = hash;
+      return;
+    }
+    const title = h('input', { type: 'text', value: suggestion.text, dir: 'auto', required: true, maxlength: 300 });
+    const note = h('input', { type: 'text', dir: 'auto', maxlength: 240, placeholder: 'Where will you start?' });
+    const pin = date === today() ? h('input', { type: 'checkbox' }) : null;
+    // Save edits separately so a first-step draft doesn't freeze the suggested
+    // title when more progress is recorded before the dialog reopens.
+    const draftId = 'target-task:' + p.id + ':' + s.id + ':' + date;
+    const titleDraft = formDraft(drafts, draftId, { title });
+    const noteDraft = formDraft(drafts, draftId + ':note', { note });
+    const detail = suggestion.amount
+      ? suggestion.amount + (suggestion.target === null ? ' left overall' : ' left for this target')
+      : 'Checkbox';
+    const result = await taskTargetDialog(null, 'Create linked task', [
+      h('div', { class: 'target-detail' }, h('small', { dir: 'auto' }, p.name), h('strong', { dir: 'auto' }, s.title),
+        h('span', {}, shortDay(date), ' · ', detail)),
+      h('label', { class: 'field' }, h('span', {}, 'Task'), title),
+      h('label', { class: 'field' }, h('span', {}, 'First step (optional)'), note),
+      pin ? h('label', { class: 'check' }, pin, 'Make this my priority today') : null,
+      h('p', { class: 'hint' }, 'You’ll confirm project progress when you finish the task.'),
+    ], h('button', { type: 'submit', class: 'btn primary' }, icon('plus'), 'Add task'), async () => {
+      if (!title.value.trim()) throw new Error('Enter a task title.');
+      const clearTitle = titleDraft.onSuccess();
+      const clearNote = noteDraft.onSuccess();
+      const saved = await api('/subtasks/' + s.id + '/task', { method: 'POST', body: {
+        day: date, text: title.value.trim(), resumeNote: note.value.trim(), projectId: p.id, title: s.title,
+        total: s.total, unit: s.unit, done: s.done, doneToday: suggestion.doneToday, target: suggestion.target,
+      } });
+      clearTitle();
+      clearNote();
+      return saved;
+    });
+    if (!result) return;
+    const pinned = pin?.checked && result.task.doneAt === null && date === today();
+    if (pinned) savePriority(result.task);
+    taskSaved(result.task);
+    if (pinned) {
+      refreshPriority();
+      return say(result.created ? 'Task added and pinned for today' : 'Existing linked task pinned for today');
+    }
+    say(result.created ? 'Linked task added for ' + shortDay(date) : 'A task is already linked for ' + shortDay(date));
+  });
+  return actions;
+}
+
 function projectCard(p, key) {
   const color = projectColor(p);
   const targets = p.subtasks.filter((s) => s.todayTarget !== null);
   return h(
-    'a',
-    { class: `card project-card${p.status === 'active' ? '' : ' muted'}`, href: `#projects/${p.id}` },
+    'section',
+    { class: `card project-card${p.status === 'active' ? '' : ' muted'}` },
     h(
       'div',
       { class: 'pc-head' },
       h('i', { class: 'dot', style: { background: color } }),
-      h('h2', { dir: 'auto', class: 'grow' }, p.name),
+      h('h2', { dir: 'auto', class: 'grow' }, h('a', { href: '#projects/' + p.id }, p.name)),
       p.status !== 'active' ? h('span', { class: 'badge' }, p.status === 'paused' ? 'Paused' : 'Finished') : null,
       h('span', { class: 'pc-pct num' }, pct(p.fraction)),
     ),
@@ -2609,10 +4471,13 @@ function projectCard(p, key) {
     targets.length
       ? h(
           'div',
-          { class: 'chips pc-targets' },
+          { class: 'pc-targets' },
           targets.map((s) => {
             const met = (s.total === null ? s.done : s.doneToday) >= s.todayTarget;
-            return h('span', { class: `chip static${met ? ' on' : ''}` }, `Today: ${s.total === null ? s.title : `${Math.max(0, s.doneToday)} of ${amountText(s.todayTarget, s.unit)}`}`);
+            return h('div', { class: 'row' },
+              h('span', { class: 'grow' }, h('bdi', {}, s.title),
+                h('small', {}, 'Today · ', s.total === null ? (met ? 'Done' : 'To do') : Math.max(0, s.doneToday) + ' of ' + amountText(s.todayTarget, s.unit))),
+              targetTaskAction(p, s, key));
           }),
         )
       : null,
@@ -2758,7 +4623,7 @@ function subtaskRow(s, p, key) {
         'aria-label': `Done: ${s.title}`,
         onchange: (e) => act(() => api(`/subtasks/${s.id}`, { method: 'PATCH', body: { done: e.target.checked, day: key } })),
       }),
-      h('div', { class: 'grow' }, h('div', { class: `sub-title${s.done >= 1 ? ' done' : ''}`, dir: 'auto' }, s.title), notesLine),
+      h('div', { class: 'grow' }, h('div', { class: `sub-title${s.done >= 1 ? ' done' : ''}`, dir: 'auto' }, s.title), notesLine, targetTaskAction(p, s, key)),
       s.todayTarget !== null && s.done < 1 ? h('span', { class: 'badge accent' }, 'planned today') : null,
       tools,
     );
@@ -2782,6 +4647,7 @@ function subtaskRow(s, p, key) {
       h('div', { class: 'sub-line' }, h('span', { class: 'sub-title', dir: 'auto' }, s.title), h('span', { class: 'num sub-count' }, subtaskSummary(s))),
       progressBar(s.fraction, color, `${s.title}: ${subtaskSummary(s)}`),
       notesLine,
+      h('div', { class: 'row sub-actions' }, targetTaskAction(p, s, key), suggestButton(p, s, key)),
     ),
     h(
       'label',
@@ -2821,6 +4687,11 @@ function todayNoteCard(p, key) {
   const note = h('textarea', { dir: 'auto', placeholder: 'What did you do on it today?', 'aria-label': 'What you did today', maxlength: 1000 });
   note.value = p.today?.note ?? '';
   const skipped = Boolean(p.today?.skipped);
+  const toggle = () => {
+    const body = { skipped: !skipped };
+    if (note.value !== (p.today?.note ?? '')) body.note = note.value;
+    return act(() => api(`/projects/${p.id}/days/${key}`, { method: 'PUT', body }));
+  };
   return card(
     'Today',
     skipped ? 'Nothing today' : p.today?.note ? 'Saved' : 'Not answered yet',
@@ -2831,11 +4702,159 @@ function todayNoteCard(p, key) {
       h('button', { class: 'btn primary sm', onclick: () => act(() => api(`/projects/${p.id}/days/${key}`, { method: 'PUT', body: { note: note.value } })) }, 'Save'),
       h(
         'button',
-        { class: `btn sm${skipped ? ' soft' : ''}`, onclick: () => act(() => api(`/projects/${p.id}/days/${key}`, { method: 'PUT', body: { note: null, skipped: !skipped } })) },
+        { class: `btn sm${skipped ? ' soft' : ''}`, onclick: toggle },
         skipped ? 'Undo “nothing today”' : 'Nothing today',
       ),
     ),
   );
+}
+
+function suggestButton(p, s, key) {
+  if (s.total === null || s.remaining <= 0 || p.status !== 'active') return null;
+  return h('button', { class: 'btn sm soft', 'aria-label': 'Suggest targets for ' + s.title,
+    onclick: () => paceDialog(s, key, s.due ?? p.due, true) }, icon('plan'), 'Suggest targets');
+}
+
+function paceDialog(s, key, due, timed = false) {
+  if (document.querySelector('dialog[open]')) return;
+  const max = shiftDay(key, 365);
+  const through = h('input', { type: 'date', min: key, max, value: due && due >= key ? (due > max ? max : due) : shiftDay(key, 6) });
+  const minutes = h('input', { type: 'number', min: 1, max: 1440, value: 30, oninput: preview });
+  const cost = h('input', { type: 'number', min: 0.1, max: 1440, step: 0.1, value: 5, oninput: preview });
+  const from = h('input', { type: 'time', value: '09:00', oninput: preview });
+  const until = h('input', { type: 'time', value: '21:00', oninput: preview });
+  const field = (name, input) => h('label', { class: 'field' }, h('span', {}, name), input);
+  const budget = timed ? h('div', { class: 'pace-budget' },
+    field('Minutes per day', minutes), field('Minutes per unit', cost), field('From', from), field('Until', until)) : null;
+  const dates = h('div', { class: 'pace-days' });
+  const summary = h('div', { class: 'pace-summary', role: 'status' });
+  const error = h('div', { role: 'alert', class: 'capture-error' });
+  const endpoint = '/subtasks/' + s.id + '/pace';
+  let rows = [];
+  let revision = 0;
+  let ready;
+  let timer;
+  const apply = h('button', { class: 'btn primary', disabled: true, onclick: oneAtATime(async () => {
+    if (!ready) return;
+    const body = ready;
+    apply.disabled = true;
+    controls.disabled = true;
+    try {
+      await api(endpoint, { method: 'PUT', body });
+      dialog.close();
+      say('Daily targets saved');
+      await render();
+    } catch (e) {
+      controls.disabled = false;
+      ready = null;
+      error.replaceChildren(e.message, ' ', h('button', { class: 'btn sm', onclick: preview }, 'Refresh preview'));
+    }
+  }) }, 'Save targets');
+  function preview() {
+    const ticket = ++revision;
+    clearTimeout(timer);
+    apply.disabled = true;
+    ready = null;
+    error.replaceChildren();
+    for (const row of rows) {
+      row.value.replaceChildren();
+      row.detail.replaceChildren();
+    }
+    const days = rows.filter((r) => r.box.checked).map((r) => r.day);
+    if (!days.length) {
+      summary.textContent = rows.length ? 'Choose at least one available day.' : 'Choose an end date within the next year.';
+      return;
+    }
+    summary.textContent = 'Calculating targets…';
+    const body = { days, through: through.value };
+    if (timed) {
+      if (![minutes, cost, from, until].every((input) => input.value && input.validity.valid) || from.value >= until.value) {
+        summary.textContent = 'Enter positive minutes and a start time before the end time.';
+        return;
+      }
+      body.budget = { dailyMinutes: Number(minutes.value), minutesPerUnit: Number(cost.value), from: from.value, until: until.value };
+    }
+    timer = setTimeout(async () => {
+      try {
+        const plan = await api(endpoint, { method: 'POST', body });
+        if (ticket !== revision) return;
+        const before = new Map(plan.previous.map((t) => [t.day, t.amount]));
+        const after = new Map(plan.targets.map((t) => [t.day, t]));
+        for (const row of rows) {
+          const old = before.get(row.day);
+          const target = after.get(row.day);
+          const amount = target?.amount || 0;
+          if (timed && target) {
+            const effort = Math.round(target.extra * body.budget.minutesPerUnit * 10) / 10;
+            row.detail.textContent = target.capacity ? `${effort} of ${target.minutes} min` : 'No unit fits';
+          }
+          row.value.replaceChildren(old && old !== amount ? h('s', { class: 'hint' }, old) : '',
+            ' ', amount ? (timed ? amountText(amount, plan.unit) : String(amount)) : old ? 'Remove' : '—');
+        }
+        const n = plan.targets.filter((t) => t.extra > 0).length;
+        const low = n ? Math.floor(plan.available / n) : 0;
+        const high = n ? Math.ceil(plan.available / n) : 0;
+        const fits = plan.available - plan.unscheduled;
+        const headline = timed ? (n ? `${amountText(fits, plan.unit)} across ${n} day${n === 1 ? '' : 's'}` : 'No available time fits a full unit.')
+          : `${amountText(plan.available, plan.unit)} over ${n} day${n === 1 ? '' : 's'} · ${low === high ? low : low + '–' + high} per day`;
+        summary.replaceChildren(h('strong', {}, plan.available ? headline : 'Later targets already cover the remaining work.'));
+        if (timed) {
+          const today = after.get(key);
+          if (today?.extra) summary.append(h('p', {}, 'Today · ', amountText(today.extra, plan.unit), ' more'));
+          if (plan.unscheduled) summary.append(h('p', { class: 'pace-warning' }, amountText(plan.unscheduled, plan.unit),
+            ' left unscheduled. Allow more time or add days.'));
+          if (plan.afterDeadline) summary.append(h('p', { class: 'pace-warning' },
+            amountText(plan.afterDeadline, plan.unit) + ' scheduled after the deadline.'));
+          if (plan.reservedLate) summary.append(h('p', { class: 'pace-warning' },
+            amountText(plan.reservedLate, plan.unit) + ' in existing targets fall after the deadline.'));
+          apply.textContent = plan.unscheduled ? 'Save partial plan' : 'Save targets';
+        }
+        if (plan.reserved) summary.append(h('p', { class: 'hint' }, amountText(plan.reserved, plan.unit) + ' scheduled after this date will stay in place.'));
+        if (plan.doneToday > 0 && days.includes(key)) summary.append(h('p', { class: 'hint' }, `Today’s total includes ${plan.doneToday} already done.`));
+        if (n) {
+          ready = { ...body, version: plan.version };
+          apply.disabled = false;
+        }
+      } catch (e) { if (ticket === revision) { summary.replaceChildren(); error.textContent = e.message; } }
+    }, 120);
+  }
+  function calendar() {
+    const checked = new Map(rows.map((r) => [r.day, r.box.checked]));
+    rows = [];
+    if (through.value >= key && through.value <= max) {
+      for (let day = key; day <= through.value; day = shiftDay(day, 1)) {
+        const box = h('input', { type: 'checkbox', checked: checked.get(day) ?? true, onchange: preview });
+        const value = h('span', { class: 'num' });
+        rows.push({ day, box, value, detail: h('small') });
+      }
+    }
+    dates.replaceChildren(...rows.map(({ day, box, value, detail }) =>
+      h('label', { class: 'template-block' }, box, h('span', {}, day === key ? 'Today' : shortDay(day), timed ? detail : null), value)));
+    preview();
+  }
+  through.oninput = calendar;
+  const pick = (label, weekdays) => h('button', { class: 'btn sm', onclick: () => {
+    for (const r of rows) r.box.checked = !weekdays || ![0, 6].includes(new Date(parseDay(r.day)).getDay());
+    preview();
+  } }, label);
+  const controls = h('fieldset', { class: 'pace-controls' },
+    budget, field('Plan through', through),
+    h('div', { class: 'row' }, pick('Every day', false), pick('Mon–Fri', true)),
+    summary, dates);
+  const dialog = h('dialog', { class: 'task-dialog templates pace-dialog', 'aria-label': timed ? 'Suggest targets' : 'Set project pace' },
+    h('div', { class: 'stack' },
+      h('h2', {}, timed ? 'Suggest daily targets' : 'Set daily pace'),
+      h('p', {}, h('strong', { dir: 'auto' }, s.title), ' · ', amountText(s.remaining, s.unit), ' left',
+        due ? (due < key ? ' · Overdue since ' : ' · Due ') + shortDay(due) : ''),
+      timed ? h('p', { class: 'hint' }, 'Adjust the estimates for this item. Only time left outside your planned blocks counts. Saving targets won’t reserve time.') : null,
+      controls, error,
+      h('div', { class: 'pace-footer' },
+        h('p', { class: 'hint' }, 'Saving replaces targets through this date and clears unchecked days. Progress stays intact.'),
+        h('div', { class: 'capture-actions' }, h('button', { class: 'btn', onclick: () => dialog.close() }, 'Cancel'), apply))));
+  dialog.onclose = () => { revision++; clearTimeout(timer); dialog.remove(); };
+  document.body.append(dialog);
+  dialog.showModal();
+  calendar();
 }
 
 function planTab(p, key) {
@@ -2858,11 +4877,13 @@ function planTab(p, key) {
     return card(
       s.title,
       s.plan ? cap(planText(s)) : 'No plan yet',
+      s.remaining > 0 && s.total !== null ? h('div', { class: 'row', style: { marginBottom: '10px' } },
+        suggestButton(p, s, key), h('button', { class: 'btn sm', onclick: () => paceDialog(s, key, s.due ?? p.due) }, 'Set daily pace')) : null,
       shown.length
         ? h(
             'table',
-            { class: 'plan-table' },
-            h('thead', {}, h('tr', {}, h('th', {}, 'Day'), h('th', {}, 'Target'), h('th', {}, 'Done'), h('th', {}, h('span', { class: 'sr' }, 'Result')))),
+            { class: 'plan-table target-plan' },
+            h('thead', {}, h('tr', {}, h('th', {}, 'Day'), h('th', {}, 'Target'), h('th', {}, 'Done'), h('th', {}, h('span', { class: 'sr' }, 'Result or task')))),
             h(
               'tbody',
               {},
@@ -2875,7 +4896,7 @@ function planTab(p, key) {
                   h('td', {}, d.day === key ? 'Today' : shortDay(d.day)),
                   h('td', {}, s.total === null ? 'Do it' : input),
                   h('td', { class: 'num' }, s.total === null ? (d.done >= 1 ? 'Done' : '—') : d.done),
-                  h('td', { class: `mark ${d.result}`, title: words[d.result] }, marks[d.result]),
+                  h('td', { class: `mark ${d.result}`, title: words[d.result] }, marks[d.result], targetTaskAction(p, s, d.day, d)),
                 );
               }),
             ),
@@ -2887,19 +4908,20 @@ function planTab(p, key) {
   });
   return [
     planned.length === 0
-      ? h('div', { class: 'callout', style: { marginBottom: '16px' } }, 'No plan yet. Plan days below, or ask Claude to “plan my ', h('span', { dir: 'auto' }, p.name), '”: it asks how much time you have and spreads the work over the days left.')
-      : h('p', { class: 'hint', style: { marginBottom: '12px' } }, 'Change a target and it saves; 0 removes the day. If you fall behind, ask Claude to re-plan.'),
+      ? h('div', { class: 'callout', style: { marginBottom: '16px' } }, 'Plan a single day or spread the remaining work over your available days.')
+      : h('p', { class: 'hint', style: { marginBottom: '12px' } }, 'Individual targets save as you edit. Enter 0 to remove a day. Set daily pace previews changes first.'),
     p.subtasks.length ? h('div', { class: 'project-grid wide' }, cards) : h('p', { class: 'empty' }, 'Add sub-tasks first.'),
   ];
 }
 
 async function historyTab(p) {
-  const days = await api(`/projects/${p.id}/history`);
+  const end = noteJump?.hash === location.hash && noteJump.kind === 'project' ? noteJump.date : null;
+  const days = await api(`/projects/${p.id}/history` + (end ? '?date=' + end : ''));
   const byId = new Map(p.subtasks.map((s) => [s.id, s]));
   if (days.length === 0) return card('History', null, h('p', { class: 'empty' }, 'Nothing yet. What you do each day shows up here.'));
   return card(
     'History',
-    'The last 90 days',
+    end ? '90 days through ' + longDate(end) : 'The last 90 days',
     h(
       'ul',
       { class: 'list history' },
@@ -2921,7 +4943,7 @@ async function historyTab(p) {
               }),
               d.skipped ? h('span', { class: 'chip static' }, 'Nothing today') : null,
             ),
-            d.note ? h('p', { class: 'history-note', dir: 'auto' }, d.note) : null,
+            d.note ? h('p', { class: 'history-note', dir: 'auto', 'data-source': 'project-' + d.day }, d.note) : null,
           ),
         ),
       ),
@@ -3044,28 +5066,52 @@ async function projectPage(id) {
  * The evening question: what did you do on each active project today? Saves as you go
  * and updates in place (no redraw), so Tab from the count to the note keeps your place.
  */
-function eveningProjectsCard(key, projects) {
+function eveningProjectsCard(key, projects, onCount) {
   const active = projects.filter((p) => p.status === 'active');
   if (active.length === 0) return null;
   const note = h('p', {});
   const answered = new Map(active.map((p) => [p.id, answeredToday(p)]));
+  const reviewedKey = 'reviewed:' + key;
+  const list = h('div', { class: 'ep-list', id: 'project-answers' });
+  const toggle = h('button', { type: 'button', class: 'btn sm soft', 'aria-controls': list.id });
+  const blocks = new Map();
   const sayCount = () => {
     const n = [...answered.values()].filter(Boolean).length;
     note.textContent = n === active.length ? 'All answered' : `${n} of ${active.length} answered`;
+    onCount?.(n);
+    const hidden = [...blocks.values()].filter((block) => block.hidden).length;
+    toggle.hidden = !n;
+    toggle.textContent = hidden ? 'Show reviewed' : 'Hide reviewed';
+    toggle.setAttribute('aria-expanded', String(!hidden));
+    list.hidden = hidden === active.length;
   };
-  sayCount();
-  const blocks = active.map((p) =>
-    eveningProjectBlock(p, key, (updated) => {
+  // Filter on load and explicit toggles only. Saving a field must not move
+  // the row while someone is still entering progress or tabbing to a note.
+  for (const p of active) {
+    const block = eveningProjectBlock(p, key, (updated) => {
       answered.set(updated.id, answeredToday(updated));
       sayCount();
-    }),
-  );
+    });
+    blocks.set(p.id, block);
+    list.append(block);
+  }
+  const showReviewed = (show) => {
+    for (const [id, block] of blocks) block.hidden = !show && answered.get(id);
+    sayCount();
+  };
+  toggle.onclick = () => {
+    const show = toggle.getAttribute('aria-expanded') === 'false';
+    drafts.write(reviewedKey, show || null);
+    showReviewed(show);
+  };
+  showReviewed(!onCount || drafts.get(reviewedKey));
   const isToday = key === today();
   return h(
     'section',
     { class: 'card evening-projects' },
     h('header', {}, h('h2', {}, isToday ? 'What did you do on your projects today?' : 'Your projects that day'), note),
-    h('div', { class: 'ep-list' }, blocks),
+    onCount ? toggle : null,
+    list,
   );
 }
 
@@ -3087,7 +5133,7 @@ function eveningProjectBlock(project, key, onChange) {
     bar.setAttribute('aria-valuenow', value);
     percent.textContent = pct(p.fraction);
     for (const s of p.subtasks) counts.get(s.id)?.(s);
-    const worked = p.subtasks.some((s) => s.doneToday !== 0) || Boolean(p.today?.note);
+    const worked = answeredToday(p);
     status.textContent = p.today?.skipped ? 'Nothing today' : worked ? '✓ Answered' : '';
     status.className = `ep-status${p.today?.skipped ? ' skipped' : worked ? ' done' : ''}`;
     skip.textContent = p.today?.skipped ? 'Undo' : 'Nothing today';
@@ -3101,12 +5147,16 @@ function eveningProjectBlock(project, key, onChange) {
       handle(error);
     }
   };
-  noteInput.addEventListener('change', () => save(`/projects/${p.id}/days/${key}`, { note: noteInput.value }));
+  // A click on Nothing today first blurs the note. Finish that save before
+  // toggling the status so the note cannot arrive late and undo the skip.
+  let pending = Promise.resolve();
+  const saveDay = (body) => {
+    pending = pending.then(() => save(`/projects/${p.id}/days/${key}`, body));
+    return pending;
+  };
+  noteInput.addEventListener('change', () => saveDay({ note: noteInput.value }));
   noteInput.addEventListener('keydown', (e) => e.key === 'Enter' && noteInput.blur());
-  skip.addEventListener('click', () => {
-    if (!p.today?.skipped) noteInput.value = '';
-    save(`/projects/${p.id}/days/${key}`, { note: null, skipped: !p.today?.skipped });
-  });
+  skip.addEventListener('click', oneAtATime(() => saveDay({ skipped: !p.today?.skipped })));
 
   // Sub-tasks still open, plus any you finished today: the rest needs no answer.
   const open = p.subtasks.filter((s) => s.remaining > 0 || s.doneToday !== 0);
@@ -3178,6 +5228,7 @@ function projectsGlanceCard(key, projects, { title = 'Projects', morning = false
                 h('i', { class: 'dot', style: { background: projectColor(p) } }),
                 h('span', { class: 'grow text', dir: 'auto' }, s.total === null ? s.title : `${amountText(s.todayTarget, s.unit)} · ${s.title}`),
                 h('span', { class: 'time' }, s.total === null ? (met ? 'done' : '') : `${Math.max(0, s.doneToday)} done`),
+                targetTaskAction(p, s, key),
               );
             }),
           ),
@@ -3566,9 +5617,153 @@ function newWorkoutCard(v, key) {
   );
 }
 
+/**
+ * The date of a workout and which day of the plan it was, to correct. `change()` is what to
+ * send, or null when both are as they were. `w` is { day, name, planDayId }.
+ */
+function workoutDayFields(w, days) {
+  const date = h('input', { type: 'date', value: w.day, max: today(), required: true });
+  const other = w.planDayId !== null && !days.some((d) => d.id === w.planDayId);
+  const plan = h('select', {},
+    other ? h('option', { value: 'other' }, `${w.name} (another plan)`) : null,
+    days.map((d) => h('option', { value: d.id }, d.name)),
+    h('option', { value: '' }, 'Not a plan day'));
+  const was = other ? 'other' : String(w.planDayId ?? '');
+  plan.value = was;
+  return {
+    el: h('div', { class: 'row workout-day' }, h('label', { class: 'field' }, h('span', {}, 'Date'), date), h('label', { class: 'field' }, h('span', {}, 'Plan day'), plan)),
+    change: () => {
+      const body = { ...(date.value !== w.day ? { day: date.value } : {}), ...(plan.value !== was ? { planDayId: plan.value ? Number(plan.value) : null } : {}) };
+      return Object.keys(body).length ? body : null;
+    },
+  };
+}
+
+// Stage the change in place. Undo never has to race an in-flight phone sync.
+function stageSetRemoval(event, label, id) {
+  const button = event.currentTarget;
+  const undo = h('button', { class: 'btn sm', type: 'button', onclick: () => {
+    staged.replaceWith(button);
+    button.focus();
+  } }, 'Undo');
+  const remove = h('button', { class: 'btn sm danger', type: 'button', onclick: async () => {
+    undo.disabled = remove.disabled = true;
+    try {
+      await api(`/exercise/sets/${id}`, { method: 'DELETE' });
+      await render();
+    } catch (error) {
+      undo.disabled = remove.disabled = false;
+      handle(error);
+    }
+  } }, 'Confirm removal');
+  const staged = h('span', { class: 'row staged-set' },
+    h('span', {}, label + ' will be removed from this workout and any synced copy.'), undo, remove);
+  button.replaceWith(staged);
+  undo.focus();
+}
+
+function timingButton(w) {
+  if (w.source !== 'manual') return null;
+  const label = w.start === null || !w.minutes ? 'Add time' : 'Edit time';
+  return h('button', { class: 'btn sm', 'aria-label': `${label} for ${w.name}`, onclick: oneAtATime(async () => {
+    try {
+      workoutTimeDialog(await api('/exercise/workouts/' + w.id));
+    } catch (error) { handle(error); }
+  }) }, label);
+}
+
+function workoutTimeDialog(w, view = null) {
+  if (document.querySelector('dialog[open]')) return;
+  const finishing = view !== null;
+  const now = Date.now();
+  const estimate = finishing && w.day === today() && dayKey(w.created) === w.day && w.created <= now;
+  const initial = w.start ?? (estimate ? w.created : null);
+  const elapsed = estimate && initial !== null ? Math.max(1, Math.round((now - initial) / 60000)) : null;
+  const at = h('input', { type: 'time', required: true, value: initial === null ? '' : clock(initial) });
+  const minutes = h('input', { type: 'number', required: true, min: 1, max: 1440, step: 'any', inputmode: 'decimal', value: w.minutes || elapsed || '' });
+  const timeline = h('input', { type: 'checkbox' });
+  const error = h('p', { role: 'alert', class: 'timing-error', hidden: true });
+  const preview = h('p', { class: 'hint' });
+  const update = () => {
+    const end = at.value && minutes.validity.valid ? onDay(w.day, at.value) + minutes.valueAsNumber * 60000 : null;
+    preview.textContent = end === null ? 'Enter a start time and duration.' : `Ends at ${clock(end)}${dayKey(end) !== w.day ? ' the next day' : ''}`;
+  };
+  update();
+  const title = finishing ? 'Finish workout' : 'Workout time';
+  const submit = h('button', { class: 'btn primary', type: 'submit' }, finishing ? 'Finish and review' : 'Save time');
+  const save = oneAtATime(async (event) => {
+    event.preventDefault();
+    const start = onDay(w.day, at.value);
+    if (clock(start) !== at.value) {
+      error.hidden = false;
+      error.textContent = 'Choose a valid local start time for this day.';
+      return;
+    }
+    submit.disabled = true;
+    try {
+      await api('/exercise/workouts/' + w.id, { method: 'PATCH', body: {
+        start, minutes: minutes.valueAsNumber, addToTimeline: timeline.checked, ...(finishing ? { finished: true } : {}),
+      } });
+      if (finishing) {
+        const key = `workout:${w.day}:${view.day.id}`;
+        const state = drafts.get(key);
+        if (state) drafts.write(key, { ...state, until: null });
+      }
+      dialog.close();
+      await render();
+      if (finishing) document.getElementById('workout-recap')?.focus();
+      say(finishing ? 'Workout finished' : 'Workout time saved');
+    } catch (err) {
+      if (err instanceof SignedOut) return handle(err);
+      error.hidden = false;
+      error.textContent = err.message;
+      submit.disabled = false;
+    }
+  });
+  const unfinished = view?.exercises.filter((x) => x.logged.length < x.state.suggestion.sets) ?? [];
+  const progress = finishing ? workoutProgress(view.exercises) : null;
+  const dialog = h('dialog', { class: 'task-dialog timing-dialog', 'aria-label': title },
+    h('form', { onsubmit: save, oninput: update },
+      h('div', {}, h('h2', {}, title), h('p', { class: 'hint' }, w.name, ' · ', longDate(w.day))),
+      progress ? h('div', { class: 'finish-progress' },
+        h('strong', {}, `${progress.completed} of ${progress.target} planned sets`),
+        unfinished.length ? h('details', {}, h('summary', {}, `${progress.remaining} remaining · finish early or keep training`),
+          h('ul', {}, unfinished.map((x) => h('li', {}, `${x.state.exercise.name} · ${x.logged.length}/${x.state.suggestion.sets}`)))) : null) : null,
+      h('div', { class: 'time-fields' },
+        h('label', { class: 'field' }, h('span', {}, 'Start time'), at),
+        h('label', { class: 'field' }, h('span', {}, 'Minutes'), minutes)),
+      preview,
+      estimate && !w.minutes ? h('p', { class: 'hint' }, 'Estimated from the first logged set. Adjust both fields as needed.') : null,
+      w.linked ? h('p', { class: 'hint' }, 'The linked timeline entry will move with this workout.')
+        : h('label', { class: 'check' }, timeline, 'Add exercise time to the timeline'),
+      error,
+      h('div', { class: 'capture-actions' }, h('button', { class: 'btn', type: 'button', onclick: () => dialog.close() }, finishing ? 'Keep training' : 'Cancel'), submit)));
+  dialog.onclose = () => dialog.remove();
+  document.body.append(dialog);
+  dialog.showModal();
+}
+
 function workoutCard(w, v) {
+  const dayFields = workoutDayFields(w, v.planDays);
+  const changeDay = h('button', { type: 'button', class: 'btn sm', 'aria-expanded': 'false', onclick: () => showDay(dayForm.hidden) }, 'Change day');
+  const dayForm = h('form', { class: 'workout-day-form', hidden: true, onsubmit: oneAtATime(async (event) => {
+    event.preventDefault();
+    const body = dayFields.change();
+    if (!body) return showDay(false);
+    try {
+      await api(`/exercise/workouts/${w.id}`, { method: 'PATCH', body });
+      say(body.day ? `Moved to ${shortDay(body.day)}` : 'Plan day changed');
+      await render();
+    } catch (error) {
+      handle(error);
+    }
+  }) }, dayFields.el, h('div', { class: 'row' }, h('button', { type: 'submit', class: 'btn primary sm' }, 'Save'), h('button', { type: 'button', class: 'btn sm', onclick: () => showDay(false) }, 'Cancel')));
+  const showDay = (open) => {
+    dayForm.hidden = !open;
+    changeDay.setAttribute('aria-expanded', String(open));
+  };
   const del = async () => {
-    if (!confirm(`Delete "${w.name}" and its ${w.sets.length} set${w.sets.length === 1 ? '' : 's'}?`)) return;
+    if (!confirm(`Delete "${w.name}" and its ${w.sets.length} set${w.sets.length === 1 ? '' : 's'}? This also removes the linked gym time and any synced copy on the next sync. Manually logged time stays.`)) return;
     try {
       await api(`/exercise/workouts/${w.id}`, { method: 'DELETE' });
       await render();
@@ -3595,14 +5790,7 @@ function workoutCard(w, v) {
                   class: 'set-pill',
                   title: 'Remove this set',
                   'aria-label': `Remove set ${s.setNo} of ${name}`,
-                  onclick: async () => {
-                    try {
-                      await api(`/exercise/sets/${s.id}`, { method: 'DELETE' });
-                      await render();
-                    } catch (error) {
-                      handle(error);
-                    }
-                  },
+                  onclick: (event) => stageSetRemoval(event, `${name} set ${s.setNo}`, s.id),
                 }, `${setAmount(s)}${s.weight !== null ? ` @ ${n1(s.weight)}` : ''}`),
               ),
             ),
@@ -3640,14 +5828,19 @@ function workoutCard(w, v) {
       'header',
       { class: 'workout-head' },
       h('div', {}, h('h2', { dir: 'auto' }, w.name, w.source !== 'manual' ? h('span', { class: 'badge', style: { marginLeft: '8px' } }, `from ${cap(w.source)}`) : null), h('p', {}, meta)),
-      h('button', { class: 'btn ghost sm danger', onclick: del }, 'Delete'),
+      h('div', { class: 'row' },
+        w.planDayId && w.source === 'manual' && (w.sets.length || w.finished) ? h('a', { class: 'btn soft sm', href: `#health/${w.day}/${w.planDayId}` }, w.finished ? 'View recap' : 'Resume') : null,
+        timingButton(w), w.source !== 'band' ? changeDay : null, h('button', { class: 'btn ghost sm danger', onclick: del }, 'Delete')),
     ),
+    dayForm,
     w.note ? h('p', { class: 'hint', dir: 'auto', style: { marginBottom: '8px' } }, w.note) : null,
     v.hearts?.[w.id] ? heartLine(v.hearts[w.id]) : null,
     exercises,
-    h('div', { class: 'add-row workout-add' }, exercise, spec, h('button', { class: 'btn primary', onclick: addSets }, 'Add sets')),
-    h('p', { class: 'hint', style: { marginTop: '6px' } }, '3x8@60 is 3 sets of 8 at 60 kg. Also 8/8/6@60, 3x10 (bodyweight), 3x30s, 5km.'),
-    v.recent.length ? h('div', { class: 'chips', style: { marginTop: '10px' } }, v.recent.slice(0, 8).map((name) => h('button', { class: 'chip', dir: 'auto', onclick: () => fill(name) }, icon('plus'), name))) : null,
+    w.finished ? h('p', { class: 'hint' }, 'Reopen this workout from the recap to log more sets.') : [
+      h('div', { class: 'add-row workout-add' }, exercise, spec, h('button', { class: 'btn primary', onclick: addSets }, 'Add sets')),
+      h('p', { class: 'hint', style: { marginTop: '6px' } }, '3x8@60 is 3 sets of 8 at 60 kg. Also 8/8/6@60, 3x10 (bodyweight), 3x30s, 5km.'),
+      v.recent.length ? h('div', { class: 'chips', style: { marginTop: '10px' } }, v.recent.slice(0, 8).map((name) => h('button', { class: 'chip', dir: 'auto', onclick: () => fill(name) }, icon('plus'), name))) : null,
+    ],
   );
 }
 
@@ -3716,7 +5909,8 @@ const VERDICT = {
 const GOAL_STATUS = { ahead: ['Ahead', 'good', '▲'], 'on track': ['On track', 'accent', '●'], behind: ['Behind', 'danger', '▼'] };
 const wLabel = (w, e) => (e.bodyweight ? (w === 0 ? 'BW' : `${w > 0 ? '+' : '−'}${n1(Math.abs(w))}`) : `${n1(w)} kg${e.perHand ? ' per hand' : e.perSide ? ' per side' : ''}`);
 const verdictBadge = (v) => (v ? h('span', { class: `badge ${VERDICT[v.kind][1]}` }, VERDICT[v.kind][0]) : null);
-const statusBadge = (p) => (p ? h('span', { class: `badge ${GOAL_STATUS[p.status][1]}`, title: `Expected now: ${n1(p.expected)} kg` }, `${GOAL_STATUS[p.status][2]} ${GOAL_STATUS[p.status][0]}`) : h('span', { class: 'badge' }, 'No data'));
+// Without goals there's nothing to be ahead of or behind, which isn't the same as nothing logged.
+const statusBadge = (p, logged) => (p ? h('span', { class: `badge ${GOAL_STATUS[p.status][1]}`, title: `Expected now: ${n1(p.expected)} kg` }, `${GOAL_STATUS[p.status][2]} ${GOAL_STATUS[p.status][0]}`) : h('span', { class: 'badge' }, logged ? 'No goal set' : 'Not logged yet'));
 const repsText = (reps) => (reps?.length ? reps.join('/') : '—');
 
 // A time chart: lines over days, one y-axis, with a crosshair and tooltip. Series are
@@ -3799,23 +5993,26 @@ function chartLegend(items) {
   return h('div', { class: 'chart-legend' }, items.map(([cls, name]) => h('span', {}, h('i', { class: `key ${cls}` }), name)));
 }
 
-/** A tiny aim-vs-actual line for a plan row. */
+/** A tiny aim-vs-actual line for a plan row; only what was lifted while it has no goals. */
 function sparkline(e) {
   const pts = e.recent;
   const goals = e.exercise.goals;
-  if (!goals.length) return null;
+  if (!goals.length && !pts.length) return null;
   const W = 120, H = 30, P = 3;
   const days = [...pts.map((p) => p.day), ...goals.map((g) => g.day)].sort();
   const t0 = parseDay(days[0]), t1 = parseDay(days.at(-1));
   const vs = [...pts.map((p) => p.weight), ...goals.map((g) => g.weight)];
-  const lo = Math.min(...vs), hi = Math.max(...vs) + 0.001;
+  const top = Math.max(...vs), bottom = Math.min(...vs);
+  // The same weight throughout runs along the middle.
+  const flat = top === bottom ? 1 : 0;
+  const lo = bottom - flat, hi = top + flat;
   const x = (d) => P + ((parseDay(d) - t0) / Math.max(1, t1 - t0)) * (W - 2 * P);
   const y = (v) => P + (1 - (v - lo) / (hi - lo)) * (H - 2 * P);
   const line = (list, f) => list.map((p, i) => `${i ? 'L' : 'M'}${x(p.day).toFixed(1)},${y(f(p)).toFixed(1)}`).join('');
   return svg(
     'svg',
-    { class: 'spark', viewBox: `0 0 ${W} ${H}`, width: W, height: H, role: 'img', 'aria-label': `${e.exercise.name}: aim against actual` },
-    svg('path', { d: line(goals, (g) => g.weight), class: 'series aim dashed' }),
+    { class: 'spark', viewBox: `0 0 ${W} ${H}`, width: W, height: H, role: 'img', 'aria-label': `${e.exercise.name}: ${goals.length ? 'aim against actual' : 'working weight, no goals set'}` },
+    goals.length ? svg('path', { d: line(goals, (g) => g.weight), class: 'series aim dashed' }) : null,
     pts.length ? svg('path', { d: line(pts, (p) => p.weight), class: 'series actual' }) : null,
     pts.length ? svg('circle', { cx: x(pts.at(-1).day), cy: y(pts.at(-1).weight), r: 2.5, class: 'dot actual' }) : null,
   );
@@ -3830,36 +6027,48 @@ let exerciseView = (() => {
 })();
 let trainingDay = null;
 
+// Replace the current entry so Back still returns to the page that opened
+// Health. Leaving the workout clears the deep link before the next render.
+function syncHealthRoute() {
+  const hash = healthRoute(location.hash, today(), trainingDay, healthTab === 'exercise' && exerciseView === 'today');
+  if (hash !== location.hash) history.replaceState(null, '', hash);
+}
+
 function exerciseViewTabs() {
-  return h(
-    'div',
-    { class: 'seg', role: 'tablist', 'aria-label': 'Exercise view', style: { marginBottom: '16px' } },
-    [['today', "Today's workout"], ['plan', 'Plan'], ['plans', 'All plans'], ['progress', 'Progress'], ['strength', 'Strength'], ['heart', 'Heart & calories'], ['log', 'Log']].map(([t, name]) =>
-      h('button', {
-        type: 'button',
-        role: 'tab',
-        class: t === exerciseView ? 'on' : '',
-        'aria-selected': String(t === exerciseView),
-        onclick: () => {
-          exerciseView = t;
-          try {
-            localStorage.setItem('raqib.exerciseView', t);
-          } catch {}
-          render();
-        },
-      }, name),
-    ),
-  );
+  const views = [['today', "Today's workout"], ['plan', 'Plan'], ['plans', 'All plans'], ['progress', 'Progress'], ['strength', 'Strength'], ['heart', 'Heart & calories'], ['log', 'Log']];
+  const choose = (view) => {
+    exerciseView = view;
+    syncHealthRoute();
+    try {
+      localStorage.setItem('raqib.exerciseView', view);
+    } catch {}
+    render();
+  };
+  const primary = ['today', 'progress', 'log'];
+  const other = views.filter(([id]) => !primary.includes(id));
+  const more = h('select', { 'aria-label': 'More exercise views', onchange: (event) => choose(event.target.value) },
+    h('option', { value: '', disabled: true }, 'More'), other.map(([id, name]) => h('option', { value: id }, name)));
+  const selected = other.find(([id]) => id === exerciseView);
+  more.value = selected?.[0] ?? '';
+  return h('div', { class: 'exercise-nav' },
+    h('div', { class: 'seg', role: 'tablist', 'aria-label': 'Exercise view' },
+      views.map(([id, name]) => h('button', {
+        type: 'button', role: 'tab', class: [id === exerciseView ? 'on' : '', primary.includes(id) ? '' : 'secondary-view'].join(' '),
+        'aria-selected': String(id === exerciseView), onclick: () => choose(id),
+      }, id === 'today' ? [h('span', { class: 'wide-label' }, name), h('span', { class: 'short-label' }, 'Workout')] : name))),
+    h('label', { class: `exercise-more${selected ? ' on' : ''}` }, 'More ▾', more),
+    selected ? h('h2', { class: 'exercise-current' }, selected[1]) : null);
 }
 
 // ---- today's workout
 
-function stepper(value, { min = 0, max = 100, label }) {
+function stepper(value, { min = 0, max = 100, label, onChange }) {
   let current = value;
   const out = h('output', { class: 'num stepper-value', 'aria-live': 'polite' }, String(current));
   const set = (v) => {
     current = Math.max(min, Math.min(max, v));
     out.textContent = String(current);
+    onChange?.(current);
   };
   const el = h(
     'div',
@@ -3871,32 +6080,56 @@ function stepper(value, { min = 0, max = 100, label }) {
   return { el, get: () => current, set };
 }
 
-function todayExerciseCard(x, v) {
+function todayExerciseCard(x, v, afterSave) {
   const s = x.state;
   const e = s.exercise;
   const sug = s.suggestion;
   const setIndex = x.logged.length;
   const lastLogged = x.logged.at(-1);
+  const draft = setDraft(drafts, v.date, v.day.id, e.id, x.logged);
   const weight = h('input', {
-    type: 'number', min: 0, step: e.step, inputmode: 'decimal', class: 'num-in weight-in',
-    value: lastLogged ? (lastLogged.weight ?? 0) : sug.weight, 'aria-label': `Weight for ${e.name}${e.perHand ? ', per hand' : e.perSide ? ', per side' : ''}`,
+    type: 'number', min: 0, max: 1000, required: true, step: e.step, inputmode: 'decimal', class: 'num-in weight-in',
+    value: draft.initial?.weight ?? (lastLogged ? (lastLogged.weight ?? 0) : sug.weight), 'aria-label': `Weight for ${e.name}${e.perHand ? ', per hand' : e.perSide ? ', per side' : ''}`,
   });
   const beatHere = sug.beat?.[setIndex];
-  const reps = stepper(beatHere ?? lastLogged?.reps ?? e.repMin, { min: 0, max: 100, label: `Reps for set ${setIndex + 1}` });
+  const reps = stepper(draft.initial?.reps ?? beatHere ?? lastLogged?.reps ?? e.repMin, {
+    label: `Reps for ${e.name}, set ${setIndex + 1}`, onChange: (n) => draft.edit(weight.value, n),
+  });
+  weight.addEventListener('input', () => draft.edit(weight.value, reps.get()));
   const log = oneAtATime(async () => {
+    if (weight.value === '' || weight.validity.rangeUnderflow || weight.validity.rangeOverflow) {
+      weight.focus();
+      weight.reportValidity();
+      return;
+    }
     try {
-      const r = await api('/training/sets', { method: 'POST', body: { date: v.date, exerciseId: e.id, weight: Number(weight.value || 0), reps: reps.get() } });
-      trainingDay = v.day.id;
-      if (r.now) say(`${e.name}: ${r.now.message}`);
+      const requestId = draft.submit(weight.value, reps.get());
+      const r = await api('/training/sets', { method: 'POST', body: {
+        date: v.date, exerciseId: e.id, weight: weight.valueAsNumber, reps: reps.get(), requestId, expectedSets: setIndex,
+      } });
+      draft.saved(requestId);
+      if (!weight.isConnected) return;
+      trainingDay = { date: v.date, id: v.day.id };
+      syncHealthRoute();
+      afterSave?.(r);
+      if (r.replayed) say('Already saved. Workout refreshed.');
+      else if (r.now && (r.now.kind === 'TOO_HEAVY' || r.logged.length >= sug.sets)) say(`${e.name}: ${r.now.message}`);
+      else say(`Set ${setIndex + 1} saved`);
       await render();
+      const next = afterSave ? document.getElementById('workout-focus') : document.getElementById(`log-set-${e.id}`);
+      if (next) {
+        next.focus({ preventScroll: true });
+        next.scrollIntoView({ block: afterSave ? 'start' : 'nearest' });
+      }
     } catch (error) {
       handle(error);
     }
   });
-  const done = setIndex >= e.sets;
+  const done = setIndex >= sug.sets;
+  const logLabel = done ? 'Log extra set' : `Log set ${setIndex + 1} of ${sug.sets}`;
   const formReset = h('input', { type: 'checkbox', checked: x.formReset, disabled: !x.logged.length });
   formReset.addEventListener('change', () => act(() => api('/training/logs', { method: 'PUT', body: { date: v.date, exerciseId: e.id, formReset: formReset.checked } })));
-  const target = `${e.sets} × ${e.repMin}–${e.repMax}`;
+  const target = `${Math.min(setIndex, sug.sets)} of ${sug.sets} sets`;
   return h(
     'section',
     { class: `card plan-ex${done ? ' done' : ''}` },
@@ -3906,6 +6139,7 @@ function todayExerciseCard(x, v) {
       h('div', {}, h('h2', {}, h('span', { class: 'pos' }, `${e.position}.`), ' ', h('a', { href: `#exercise/${e.id}` }, e.name)),
         h('div', { class: 'row tags' },
           h('span', { class: 'badge' }, target),
+          sug.sets !== e.sets ? h('span', { class: 'badge' }, `Base plan · ${e.sets} sets`) : null,
           e.laterSlot ? h('span', { class: 'badge dawn', title: `A muscle it trains was already worked this session, so the target is lowered: add weight at ${sug.threshold} total reps, no set under ${sug.lowestOk}.` }, 'Later slot · target lowered') : null,
           e.perHand ? h('span', { class: 'badge' }, 'Per hand') : null,
           e.perSide ? h('span', { class: 'badge' }, 'Per side') : null,
@@ -3916,48 +6150,204 @@ function todayExerciseCard(x, v) {
     sug.verdict && sug.last
       ? h('p', { class: 'hint' }, `Last time (${shortDay(sug.last.day)}): ${wLabel(sug.last.weight, e)} × ${repsText(sug.last.reps)} → `, h('b', {}, sug.verdict.message), s.comparedWith === 'history' ? ' (from imported history)' : '')
       : null,
-    e.note ? h('p', { class: 'hint' }, e.note) : null,
+    e.note ? h('details', { class: 'exercise-note' }, h('summary', {}, 'Exercise notes'), h('p', { class: 'hint' }, e.note)) : null,
     x.logged.length
       ? h('div', { class: 'row logged' },
           x.logged.map((l, i) =>
             h('span', { class: 'chip static' }, `${i + 1}: ${l.reps ?? '?'} @ ${wLabel(l.weight ?? 0, e)}`,
-              h('button', { class: 'chip-x', 'aria-label': `Remove set ${i + 1}`, onclick: () => act(() => api(`/training/sets/${l.id}`, { method: 'DELETE' })) }, '×'))),
+              h('button', { class: 'chip-x', 'aria-label': `Remove set ${i + 1}`, onclick: (event) => stageSetRemoval(event, `${e.name} set ${i + 1}`, l.id) }, '×'))),
           x.now
             ? h('span', { class: 'verdict' },
-                x.now.kind === 'TOO_HEAVY' || setIndex >= e.sets ? [verdictBadge(x.now), ' ', x.now.message] : 'So far',
+                x.now.kind === 'TOO_HEAVY' || done ? [verdictBadge(x.now), ' ', x.now.message] : 'So far',
                 x.now.kind !== 'TOO_HEAVY' ? ` · ${x.now.total} of ${x.now.threshold} reps to add weight` : '')
             : null)
       : null,
     h('div', { class: 'row log-row' },
       h('label', { class: 'field' }, h('span', {}, e.bodyweight ? 'Added kg' : e.perHand ? 'kg per hand' : e.perSide ? 'kg per side' : 'kg'), weight),
       h('div', { class: 'field' }, h('span', {}, `Reps, set ${setIndex + 1}${done ? ' (extra)' : ''}`), reps.el),
-      h('button', { class: `btn ${done ? '' : 'primary'} big`, onclick: log }, done ? 'Log extra set' : `Log set ${setIndex + 1} of ${e.sets}`),
+      h('button', { id: `log-set-${e.id}`, class: `btn ${done ? '' : 'primary'} big`, onclick: log, 'aria-label': `${logLabel} for ${e.name}` }, logLabel),
       h('label', { class: 'check', title: 'You lowered the weight on purpose because form broke: not counted as a regression.' }, formReset, ' Form reset'),
     ),
     s.flags.length ? h('div', { class: 'callout', style: { marginTop: '10px' } }, s.flags.map((f) => h('div', {}, f.message))) : null,
   );
 }
 
+function restCountdown(state, save) {
+  const clock = h('strong', { class: 'num', role: 'timer', 'aria-label': 'Rest remaining' });
+  const label = h('span', { role: 'status' }, 'Rest');
+  const stop = h('button', { class: 'btn sm', onclick: () => {
+    state.until = null;
+    save();
+    row.remove();
+  } }, 'End rest');
+  const extend = h('button', { class: 'btn sm', 'aria-label': 'Add 30 seconds', onclick: () => {
+    state.until = Math.max(Date.now(), state.until) + 30000;
+    save();
+    tick();
+  } }, '+30s');
+  const row = h('div', { class: 'row rest-clock' }, label, clock, extend, stop);
+  let timer;
+  const tick = () => {
+    clearTimeout(timer);
+    const left = restLeft(state.until, Date.now());
+    const status = left ? 'Rest' : 'Rest complete';
+    if (status !== label.textContent) label.textContent = status;
+    clock.textContent = left ? `${Math.floor(left / 60)}:${pad(left % 60)}` : '';
+    stop.textContent = left ? 'End rest' : 'Dismiss';
+    if (left) timer = setTimeout(() => { if (row.isConnected) tick(); }, 500);
+  };
+  tick();
+  return row;
+}
+
+function workoutRecap(v) {
+  const w = v.workout;
+  const { completed, target, remaining } = workoutProgress(v.exercises);
+  const logged = v.exercises.filter((x) => x.logged.length);
+  const actual = logged.reduce((sum, x) => sum + x.logged.length, 0);
+  const unfinished = v.exercises.filter((x) => x.logged.length < x.state.suggestion.sets);
+  const reopen = oneAtATime(async () => {
+    try {
+      await api('/exercise/workouts/' + w.id, { method: 'PATCH', body: { finished: false } });
+      await render();
+      say('Workout reopened. Your sets and times are saved.');
+    } catch (error) { handle(error); }
+  });
+  const row = (x) => {
+    const e = x.state.exercise;
+    const summary = x.recap;
+    const previous = summary?.previous;
+    const line = (s) => `${wLabel(s.weight, e)} × ${repsText(s.reps)}`;
+    return h('li', {},
+      h('div', { class: 'row' }, h('a', { class: 'grow', href: `#exercise/${e.id}/${w.id}` }, e.name),
+        h('span', { class: 'badge' }, `${x.logged.length}/${x.state.suggestion.sets} sets`)),
+      summary ? [
+        h('div', { class: 'row' }, h('strong', { class: 'num' }, line(summary.current)),
+          previous ? h('span', { class: 'badge accent' }, sessionChange(summary.current, previous)) : null),
+        previous ? h('div', { class: 'hint' }, 'Previous · ', h('a', { href: `#exercise/${e.id}/${previous.workoutId}` }, shortDay(previous.day)), ' · ', line(previous))
+          : h('div', { class: 'hint' }, 'First comparable session'),
+        h('div', { class: 'next-target' }, `Next · ${wLabel(summary.next.weight, e)} × ${summary.next.sets} sets`),
+        h('div', { class: 'hint' }, summary.next.reason),
+      ] : h('div', { class: 'hint' }, 'No comparable working set. Review the logged sets in Log.'));
+  };
+  return h('section', { class: 'card workout-recap', id: 'workout-recap', tabindex: -1, 'aria-label': 'Workout recap' },
+    h('header', {}, h('div', {}, h('h2', {}, 'Workout recap'), h('div', { class: 'hint' }, w.name, ' · ', span(w.start, w.start + w.minutes * 60000), ' · ', duration(w.minutes * 60000))),
+      h('div', { class: 'row' }, timingButton(w), h('button', { class: 'btn soft sm', onclick: reopen }, 'Reopen workout'))),
+    h('strong', {}, `${completed} of ${target} planned sets`, actual > completed ? ` · ${actual - completed} extra` : ''),
+    remaining ? h('details', { class: 'finish-progress' }, h('summary', {}, `${remaining} sets left out`),
+      h('ul', {}, unfinished.map((x) => h('li', {}, `${x.state.exercise.name} · ${x.logged.length}/${x.state.suggestion.sets}`)))) : null,
+    h('p', { class: 'hint' }, 'Working sets at the heaviest weight for each exercise. Select a date to review the earlier session.'),
+    h('ul', { class: 'recap-lifts' }, logged.map(row)));
+}
+
+function workoutPanel(v) {
+  if (v.workout?.finished) return workoutRecap(v);
+  if (!v.exercises.length) return h('p', { class: 'empty' }, 'No exercises on this day of the plan.');
+  const key = `workout:${v.date}:${v.day.id}`;
+  const state = drafts.get(key) ?? {};
+  const save = () => drafts.write(key, state);
+  const change = async (patch) => {
+    Object.assign(state, patch);
+    save();
+    await render();
+    const panel = document.getElementById('workout-focus');
+    panel?.focus({ preventScroll: true });
+    panel?.scrollIntoView({ block: 'start' });
+  };
+  const toggle = h('button', { class: 'btn sm soft', 'aria-pressed': String(!!state.focused), onclick: () => change({ focused: !state.focused, until: null }) },
+    state.focused ? 'Show all exercises' : 'Focus mode');
+  const finish = v.workout?.source === 'manual' && v.exercises.some((x) => x.logged.length)
+    ? h('button', { class: 'btn sm primary', onclick: () => workoutTimeDialog(v.workout, v) }, 'Finish workout') : null;
+  const tools = h('div', { class: 'row workout-tools' }, toggle, finish);
+  if (!state.focused) {
+    return [tools, h('div', { class: 'stack' }, v.exercises.map((x) => todayExerciseCard(x, v)))];
+  }
+
+  const { current, next, deferred } = workoutFocus(v.exercises, state);
+  const active = current?.state.exercise;
+  const canRest = v.date === today();
+  if (canRest) {
+    const timer = h('input', { type: 'checkbox', checked: state.rest !== false, onchange: () => {
+      state.rest = timer.checked;
+      state.until = null;
+      save();
+      render();
+    } });
+    tools.insertBefore(h('label', { class: 'check' }, timer, 'Rest timer'), finish);
+  }
+  const select = (id) => change({ active: id, skipped: deferred.filter((n) => n !== id) });
+  const skip = () => change({ active: next?.state.exercise.id, skipped: [...deferred, active.id], until: null });
+  const afterSave = (result) => {
+    const complete = result.logged.length >= current.state.suggestion.sets;
+    state.active = complete ? next?.state.exercise.id : active.id;
+    state.skipped = deferred;
+    state.until = canRest && state.rest !== false && !result.replayed && state.active && current.restSeconds
+      ? Date.now() + current.restSeconds * 1000 : null;
+    state.restSet = result.logged.at(-1)?.id;
+    save();
+  };
+  const rest = canRest && state.until && v.exercises.some((x) => x.logged.some((s) => s.id === state.restSet));
+  const queue = v.exercises.filter((x) => x !== current).map((x) => {
+    const e = x.state.exercise;
+    const skipped = deferred.includes(e.id);
+    const done = x.logged.length >= x.state.suggestion.sets;
+    return h('button', { class: `exercise-jump${done ? ' complete' : ''}`, onclick: () => select(e.id) },
+      h('span', {}, h('span', { class: 'pos' }, e.position + '. '), e.name),
+      h('span', { class: 'num' }, `${x.logged.length}/${x.state.suggestion.sets}`),
+      h('span', { class: 'jump-action' }, skipped ? 'Resume' : done ? 'Review' : x === next ? 'Next' : 'Open'));
+  });
+  return [tools, h('section', { id: 'workout-focus', tabindex: -1, 'aria-label': 'Focused workout' },
+    rest ? restCountdown(state, save) : null,
+    current ? todayExerciseCard(current, v, afterSave) : h('div', { class: 'callout' },
+      deferred.length ? 'Only skipped exercises remain. Choose Resume to continue.' : 'All planned sets complete. Choose an exercise to review or add a set.'),
+    current ? h('div', { class: 'row workout-up-next' },
+      h('span', { class: 'hint' }, next ? `Next · ${next.state.exercise.name}` : deferred.length ? 'Skipped exercises below' : 'Last exercise'),
+      current.logged.length < current.state.suggestion.sets ? h('button', { class: 'btn sm', onclick: skip }, 'Skip for now') : null) : null,
+    queue.length ? h('div', { class: 'exercise-queue' }, queue) : null)];
+}
+
 async function trainingToday(key) {
-  const v = await api(`/training/today?date=${key}${trainingDay ? `&day=${trainingDay}` : ''}`);
+  const selected = trainingDay?.date === key ? trainingDay.id : null;
+  let v;
+  try {
+    v = await api(`/training/today?date=${key}${selected ? `&day=${selected}` : ''}`);
+  } catch (error) {
+    if (!selected || error.status !== 404) throw error;
+    return card('This plan day is no longer available', null,
+      h('button', { class: 'btn', onclick: () => {
+        trainingDay = null;
+        syncHealthRoute();
+        render();
+      } }, 'Open the suggested workout'));
+  }
+  const choose = (id) => {
+    trainingDay = { date: key, id };
+    syncHealthRoute();
+    render();
+  };
   const days = h(
     'div',
-    { class: 'seg', role: 'tablist', 'aria-label': 'Plan day' },
+    { class: 'seg plan-day-tabs', role: 'tablist', 'aria-label': 'Plan day' },
     v.days.map((d) =>
       h('button', {
         type: 'button', role: 'tab', class: d.id === v.day.id ? 'on' : '', 'aria-selected': String(d.id === v.day.id),
-        onclick: () => {
-          trainingDay = d.id;
-          render();
-        },
+        onclick: () => choose(d.id),
       }, d.name, d.id === v.next ? ' ·' : ''),
     ),
   );
-  const logged = v.exercises.filter((x) => x.logged.length).length;
+  const picker = h('select', { class: 'plan-day-picker', 'aria-label': 'Plan day', onchange: (event) => choose(Number(event.target.value)) },
+    v.days.map((d) => h('option', { value: d.id }, d.name, d.id === v.next ? ' · Next' : '')));
+  picker.value = v.day.id;
+  const { completed, target, remaining } = workoutProgress(v.exercises);
   return [
-    h('div', { class: 'row', style: { marginBottom: '12px', justifyContent: 'space-between' } }, days,
-      h('span', { class: 'hint' }, v.day.id === v.next ? 'Next in your rotation' : '', v.day.note ? ` · ${v.day.note}` : '', logged ? ` · ${logged} of ${v.exercises.length} logged` : '')),
-    v.exercises.length ? h('div', { class: 'stack' }, v.exercises.map((x) => todayExerciseCard(x, v))) : h('p', { class: 'empty' }, 'No exercises on this day of the plan.'),
+    h('div', { class: 'training-head' },
+      h('div', { class: 'row' }, days, picker,
+        target ? h('div', { class: 'set-progress' },
+          h('strong', {}, `${completed} of ${target} sets`),
+          h('span', { class: 'hint' }, remaining ? `${remaining} remaining` : 'Target reached'),
+          h('progress', { max: target, value: completed, 'aria-label': 'Planned sets completed' })) : null),
+      v.day.note ? h('p', { class: 'hint' }, v.day.note) : null),
+    workoutPanel(v),
   ];
 }
 
@@ -3989,9 +6379,9 @@ async function trainingPlan() {
             return h('tr', {},
               h('td', {}, h('a', { href: `#exercise/${e.exercise.id}` }, e.exercise.name), e.flags.length ? h('div', { class: 'hint flag-line' }, e.flags.map((f) => f.kind).join(' · ')) : null),
               h('td', { class: 'num' }, e.currentLabel ?? '—'),
-              h('td', { class: 'num' }, p ? `${wLabel(p.goal.weight, e.exercise)} by ${shortDay(p.goal.day)}` : '—'),
+              h('td', { class: 'num' }, p ? `${wLabel(p.goal.weight, e.exercise)} by ${shortDay(p.goal.day)}` : e.currentLabel && !e.exercise.goals.length ? h('a', { href: `#exercise/${e.exercise.id}` }, 'Set a goal') : '—'),
               h('td', {}, p ? h('div', { class: 'row', style: { flexWrap: 'nowrap' } }, progressBar(p.ratio, 'var(--chart-actual)', 'Of the goal', 'mini'), h('span', { class: 'num' }, e.exercise.bodyweight && p.goal.weight === 0 ? '—' : pct(p.ratio))) : '—'),
-              h('td', {}, statusBadge(p)),
+              h('td', {}, statusBadge(p, e.currentLabel !== null)),
               h('td', {}, sparkline(e)),
             );
           })),
@@ -4046,21 +6436,71 @@ function muscleCard(load) {
 }
 
 async function trainingPlans() {
-  const v = await api('/training/plans');
-  const plan = v.plans.find((p) => p.name === plansPick) ?? v.plans.find((p) => p.active) ?? v.plans[0];
-  const pick = (name) => {
-    plansPick = name;
-    try {
-      localStorage.setItem('raqib.plansPick', name);
-    } catch {}
-    render();
+  const pc = await api('/training/plans?source=pc');
+  const local = pc.plans[0];
+  const message = h('span', { class: 'hint', role: 'status' }, pc.error ?? '');
+  const retry = h('button', { type: 'button', class: 'btn soft sm', hidden: true, onclick: () => loadPhone() }, 'Retry');
+  const choices = h('div', { class: 'chips plan-choices', role: 'group', 'aria-label': 'Choose a plan' });
+  const content = h('div', {}, planSummary(local));
+  const page = h('div', {}, h('div', { class: 'row plan-source' }, message, retry), choices, content);
+  let keepLocal = false;
+  const select = (plan, button) => {
+    for (const chip of choices.children) {
+      chip.classList.toggle('on', chip === button);
+      chip.setAttribute('aria-pressed', String(chip === button));
+    }
+    content.replaceChildren(planSummary(plan));
+    if (plan !== local) {
+      plansPick = plan.name;
+      remember('raqib.plansPick', plan.name);
+    }
   };
+  const add = (plan) => {
+    const button = h('button', { type: 'button', class: 'chip', 'aria-pressed': 'false', onclick: () => {
+      keepLocal = plan === local;
+      select(plan, button);
+    } }, plan === local ? 'This PC' : plan.name, plan !== local && plan.active ? h('span', { class: 'badge accent' }, 'Active') : null);
+    choices.append(button);
+    return button;
+  };
+  const pcButton = add(local);
+  pcButton.classList.add('on');
+  pcButton.setAttribute('aria-pressed', 'true');
+  // Don't replace a plan someone has started reading or interacting with.
+  const stay = () => { keepLocal = true; };
+  for (const event of ['pointerdown', 'wheel', 'focusin']) content.addEventListener(event, stay, { passive: true });
+  async function loadPhone() {
+    retry.hidden = true;
+    message.textContent = 'Showing this PC’s plan while the gym app responds…';
+    try {
+      const v = await api('/training/plans');
+      if (!page.isConnected) return;
+      if (v.source === 'phone' && v.plans.length) {
+        const preferred = v.plans.find((p) => p.name === plansPick) ?? v.plans.find((p) => p.active) ?? v.plans[0];
+        for (const p of v.plans) {
+          const button = add(p);
+          if (!keepLocal && p === preferred) select(p, button);
+        }
+        message.textContent = 'Choose a plan to compare weekly sets. Edit gym app plans on your phone.';
+        return;
+      }
+      message.textContent = v.error ?? 'Only this PC’s plan is available.';
+      retry.hidden = !v.phoneAvailable;
+    } catch (error) {
+      if (!page.isConnected) return;
+      if (error instanceof SignedOut) return handle(error);
+      message.textContent = 'Couldn’t refresh gym plans. This PC’s plan is still available.';
+      retry.hidden = false;
+    }
+  }
+  if (pc.phoneAvailable) void loadPhone();
+  else if (!pc.error) message.textContent = 'Showing this PC’s plan.';
+  return page;
+}
+
+function planSummary(plan) {
   const sets = plan.days.reduce((n, d) => n + d.exercises.reduce((k, e) => k + e.sets, 0), 0);
-  return [
-    v.error ? h('p', { class: 'hint', style: { marginBottom: '12px' } }, v.error, ' Showing this PC\'s plan.') : null,
-    v.source === 'phone' ? h('p', { class: 'hint', style: { marginBottom: '12px' } }, 'Plans from the gym app. Make and edit them on the phone.') : null,
-    h('div', { class: 'chips', style: { marginBottom: '16px' }, role: 'radiogroup', 'aria-label': 'Plan' },
-      v.plans.map((p) => h('button', { type: 'button', class: `chip${p === plan ? ' on' : ''}`, role: 'radio', 'aria-checked': String(p === plan), onclick: () => pick(p.name) }, p.name, p.active ? h('span', { class: 'badge accent' }, 'Active') : null))),
+  return h('div', {},
     h('div', { class: 'stats' },
       stat('Days a week', String(plan.days.length), plan.days.map((d) => d.name).join(' · ')),
       stat('Sets a week', String(sets), plan.days.map((d) => d.exercises.reduce((k, e) => k + e.sets, 0)).join(' + ')),
@@ -4075,7 +6515,7 @@ async function trainingPlans() {
             h('thead', {}, h('tr', {}, ['Exercise', 'Sets × reps'].map((t) => h('th', {}, t)))),
             h('tbody', {}, d.exercises.map((e) => h('tr', {}, h('td', {}, e.name, e.note ? h('div', { class: 'hint' }, e.note) : null), h('td', { class: 'num' }, `${e.sets} × ${e.repMin}–${e.repMax}`)))))
           : h('p', { class: 'empty' }, 'No exercises yet.')))),
-  ];
+  );
 }
 
 function addExerciseCard(v) {
@@ -4263,7 +6703,7 @@ const CONFIDENCE = { high: 'High', medium: 'Medium', low: 'Low' };
 /** How sure a group's score is, and why: its best lift is the reference lift or a conversion. */
 const confidenceCell = (g) => g.confidence
   ? [h('div', { class: 'conf' }, h('i', { class: `conf-dot ${g.confidence}`, 'aria-hidden': 'true' }), CONFIDENCE[g.confidence]),
-    h('div', { class: 'hint' }, g.confidence === 'high' ? 'scored on the lift itself' : `${g.best.exercise}, converted`)]
+    h('div', { class: 'hint' }, g.id === 'tibialis' ? 'estimated scale · weight per foot' : g.confidence === 'high' ? 'scored on the lift itself' : `${g.best.exercise}, converted`)]
   : '—';
 /** Points into the current level, 0–99; null at Elite or without a score. */
 const intoLevel = (score) => (score === null || score >= 500 ? null : score % 100);
@@ -4300,6 +6740,84 @@ function levelProgress(score, next) {
     h('span', { style: { width: `${into}%` } }));
 }
 
+// Preserve blank weeks on the time axis. A gap means there was no score.
+function muscleHistory(g, trend) {
+  const weeks = trend.map((p) => ({ day: p.day, score: p.groups[g.id] ?? null }));
+  const values = weeks.map((w) => w.score).filter((v) => v !== null);
+  if (values.length < 2) return h('p', { class: 'hint' }, 'A trend will appear after two weeks with scores.');
+  const prior = weeks.at(-5)?.score;
+  const change = prior == null || g.score === null ? null : g.score - prior;
+  const lo = Math.max(0, Math.floor((Math.min(...values) - 10) / 25) * 25);
+  const hi = Math.ceil((Math.max(...values) + 10) / 25) * 25;
+  const x = (i) => 32 + i * 318 / (weeks.length - 1);
+  const y = (score) => 9 + (hi - score) * 70 / (hi - lo);
+  const marker = svg('line', { y1: 5, y2: 84, class: 'crosshair' });
+  const dot = svg('circle', { r: 5, class: 'dot actual' });
+  const chart = svg('svg', { class: 'time-chart muscle-chart', viewBox: '0 0 360 90', 'aria-hidden': 'true' },
+    [lo, hi].map((v) => [svg('line', { x1: 32, x2: 350, y1: y(v), y2: y(v), class: 'grid-line' }),
+      svg('text', { x: 25, y: y(v) + 4, 'text-anchor': 'end', class: 'axis-text' }, String(v))]),
+    svg('path', { class: 'series actual', d: weeks.map((w, i) => w.score === null ? '' :
+      `${weeks[i - 1]?.score == null ? 'M' : 'L'}${x(i)} ${y(w.score)}`).join(' ') }),
+    weeks.map((w, i) => w.score === null ? null : svg('circle', { r: 2.6, class: 'dot actual', cx: x(i), cy: y(w.score) })),
+    marker, dot);
+  const picker = h('select', { 'aria-label': 'Weekly muscle score' },
+    weeks.map((w, i) => h('option', { value: i }, `${shortDay(w.day)} · ${w.score ?? 'No score'}`)).reverse());
+  const select = (i) => {
+    picker.value = String(i);
+    marker.setAttribute('x1', x(i));
+    marker.setAttribute('x2', x(i));
+    dot.setAttribute('cx', x(i));
+    dot.setAttribute('cy', y(weeks[i].score ?? lo));
+    dot.setAttribute('visibility', weeks[i].score === null ? 'hidden' : 'visible');
+  };
+  picker.addEventListener('change', () => select(Number(picker.value)));
+  chart.addEventListener('click', (event) => {
+    const rect = chart.getBoundingClientRect();
+    const at = ((event.clientX - rect.left) / rect.width * 360 - 32) / 318;
+    select(Math.round(Math.min(1, Math.max(0, at)) * (weeks.length - 1)));
+  });
+  select(weeks.length - 1);
+  return h('section', {}, h('div', { class: 'muscle-pair' }, h('strong', {}, 'Weekly score'),
+    change !== null ? h('span', { class: 'hint' }, `${change > 0 ? '+' : ''}${change} in 4 weeks`) : null),
+    chart, h('div', { class: 'muscle-pair' }, h('span', { class: 'hint' }, shortDay(weeks[0].day)), picker));
+}
+
+function muscleDialog(d, g) {
+  if (!g || document.querySelector('dialog[open]')) return;
+  const plan = (d.planLifts ?? []).filter((lift) => lift.group === g.id);
+  const dialog = h('dialog', { class: 'task-dialog templates muscle-dialog', 'aria-labelledby': 'muscle-title' });
+  const close = () => dialog.close();
+  dialog.append(h('div', { class: 'stack' },
+    h('header', {}, h('h2', { id: 'muscle-title' }, g.name), h('button', { class: 'btn ghost sm', onclick: close }, 'Close')),
+    h('div', { class: 'muscle-score' },
+      h('div', { class: 'muscle-pair' }, h('strong', {}, g.score ?? '—', ' · ', levelText(g)),
+        g.next ? h('span', {}, `${g.next.score - g.score} to ${g.next.level}`) : null),
+      levelProgress(g.score, g.next),
+      g.best ? h('p', {}, h('bdi', { dir: 'auto' }, g.best.exercise), ' · ', liftText(g.best))
+        : h('p', {}, 'Log a qualifying set of ', g.reference, ' or a matching exercise to see a score.'),
+      g.lapsed ? h('p', { class: 'warn-ink' }, `Older result · kept until ${shortDay(g.keptUntil)}`) : null,
+      g.next ? h('p', {}, g.milestone ? [h('b', {}, '+25 points'), ' · ', liftText(g.milestone), h('br')] : null,
+        h('b', {}, g.next.level), ' · ', liftText(g.next)) : null),
+    muscleHistory(g, d.trend),
+    g.lifts.length ? h('section', {}, h('strong', {}, 'Best set per exercise'),
+      g.lifts.map((l) => h('div', { class: 'muscle-pair muscle-item' },
+        h('div', {}, h('bdi', { dir: 'auto' }, l.exercise), h('p', { class: 'hint' }, shortDay(l.day), ' · ', liftText(l))),
+        h('b', { class: 'num' }, l.score))),
+      h('p', { class: 'hint' }, `The highest score counts. ${CONFIDENCE[g.confidence]} confidence. `,
+        g.id === 'tibialis' ? 'Estimated scale using the weight on one foot.' : `Reference lift · ${g.reference}.`)) : null,
+    plan.length ? h('section', {}, h('strong', {}, 'In your current plan'),
+      plan.map((l) => h('a', { class: 'muscle-pair muscle-item', href: '#exercise/' + l.id, onclick: close },
+        h('bdi', { dir: 'auto' }, l.name), h('span', { class: 'hint' }, l.day, ' →')))) : null,
+  ));
+  window.addEventListener('hashchange', close, { once: true });
+  dialog.addEventListener('close', () => {
+    window.removeEventListener('hashchange', close);
+    dialog.remove();
+  }, { once: true });
+  document.body.append(dialog);
+  dialog.showModal();
+}
+
 // The figure picks out a group; the table rows pick out the same one.
 let showFigureGroup = () => {};
 
@@ -4308,7 +6826,7 @@ function bodyFigure(d) {
   const wrap = h('div', { class: 'figure-wrap' });
   // Built by the server from fixed shapes; group names are escaped there.
   wrap.innerHTML = figureMode === 'relative' && d.figureRelative ? d.figureRelative : d.figure;
-  const readout = h('p', { class: 'hint figure-readout', 'aria-live': 'polite' }, 'Point at a muscle, or tab to its number, to see its score.');
+  const readout = h('p', { class: 'hint figure-readout', 'aria-live': 'polite' }, 'Select a muscle or its score for history and targets.');
   const byId = new Map(d.scores.groups.map((g) => [g.id, g]));
   const show = (id) => {
     const g = byId.get(id);
@@ -4319,7 +6837,16 @@ function bodyFigure(d) {
   };
   showFigureGroup = show;
   wrap.addEventListener('pointerover', (e) => e.target.dataset?.group && show(e.target.dataset.group));
-  wrap.addEventListener('click', (e) => e.target.dataset?.group && show(e.target.dataset.group));
+  const open = (id) => {
+    show(id);
+    muscleDialog(d, byId.get(id));
+  };
+  wrap.addEventListener('click', (e) => e.target.dataset?.group && open(e.target.dataset.group));
+  wrap.addEventListener('keydown', (e) => {
+    if (!e.target.dataset?.group || !['Enter', ' '].includes(e.key)) return;
+    e.preventDefault();
+    if (!e.repeat) open(e.target.dataset.group);
+  });
   wrap.addEventListener('focusin', (e) => e.target.dataset?.group && show(e.target.dataset.group));
   const mode = h('div', { class: 'seg', role: 'radiogroup', 'aria-label': 'Shading' },
     [['relative', 'vs your average'], ['level', 'Level']].map(([v, name]) =>
@@ -4379,7 +6906,7 @@ async function trainingStrength(key) {
   const gains = (d.gains ?? []).filter((g) => g.change > 0).slice(0, 3);
   return [
     h('div', { class: 'stats' },
-      stat('Strength score', s.overall ?? '—', s.overall === null ? 'no recent lifts' : `${s.overallLevel ?? 'Below beginner'}${overallNext ? ` · ${overallNext - s.overall} to ${nextName}` : ''}`),
+      stat('Strength score', s.overall ?? '—', s.overall === null ? (scored.length ? 'individual levels only' : 'no recent lifts') : `${s.overallLevel ?? 'Below beginner'}${overallNext ? ` · ${overallNext - s.overall} to ${nextName}` : ''}`),
       stat('Upper body', s.upper ?? '—', 'chest, back, shoulders, arms'),
       stat('Lower body', s.lower ?? '—', 'quads, glutes, hamstrings'),
       stat('Last 4 weeks', change === null ? '—' : `${change > 0 ? '+' : ''}${change}`, `points overall · ${n1(s.bodyweight)} kg, ${weighed}`),
@@ -4408,10 +6935,10 @@ async function trainingStrength(key) {
       ),
     ),
     h('div', { style: { marginTop: '16px' } }, card('Muscle groups', 'Best lift in 90 days, as a 1RM on the reference lift for your weight; 100 points a level',
-      h('table', { class: 'plan-table strength-table' },
+      h('div', { class: 'table-wrap', tabindex: 0, role: 'region', 'aria-label': 'Muscle group scores' }, h('table', { class: 'plan-table strength-table' },
         h('thead', {}, h('tr', {}, ['Group', 'Score · 6 months', 'Level', 'Best lift', 'Confidence', 'Next'].map((t) => h('th', {}, t)))),
         h('tbody', {}, s.groups.map((g) => h('tr', { class: 'strength-row', 'data-group': g.id, onpointerenter: () => showFigureGroup(g.id) },
-          h('td', {}, h('b', {}, g.name)),
+          h('td', {}, h('button', { type: 'button', class: 'muscle-link', 'aria-haspopup': 'dialog', onclick: () => muscleDialog(d, g) }, g.name)),
           h('td', {}, h('div', { class: 'score-cell' }, h('span', { class: 'num' }, g.score ?? '—'), scoreSparkline(d.trend.map((p) => p.groups[g.id] ?? null), `${g.name} over 6 months`))),
           h('td', {}, h('span', { class: `badge${g.level ? ' accent' : ''}` }, levelText(g)), levelProgress(g.score, g.next)),
           h('td', {}, g.best
@@ -4421,10 +6948,11 @@ async function trainingStrength(key) {
             : h('span', { class: 'hint' }, `Log a ${g.reference.toLowerCase()} or similar`)),
           h('td', {}, confidenceCell(g)),
           h('td', {}, nextCell(g)),
-        )))),
-      s.uncounted?.length ? h('details', { class: 'uncounted' }, h('summary', { class: 'hint' }, `${s.uncounted.length} logged ${s.uncounted.length === 1 ? 'lift counts' : 'lifts count'} toward no group (isolation work, or a lift it doesn't know)`), h('p', { class: 'hint' }, s.uncounted.join(' · '))) : null,
+        ))))),
+      s.uncounted?.length ? h('details', { class: 'uncounted' }, h('summary', { class: 'hint' }, `${s.uncounted.length} logged ${s.uncounted.length === 1 ? 'lift counts' : 'lifts count'} toward no group`), h('p', { class: 'hint' }, s.uncounted.join(' · '))) : null,
       h('p', { class: 'hint', style: { marginTop: '12px' } },
-        `${strengthStandards === 'women' ? "Women's" : "Men's"} standards (change in `, h('a', { href: '#settings' }, 'Settings'), '). Dumbbell, cable and machine lifts convert conservatively; sets over 15 reps don\'t count.'))),
+        `${strengthStandards === 'women' ? "Women's" : "Men's"} standards (change in `, h('a', { href: '#settings' }, 'Settings'), '). Scores use bodyweight benchmarks and sets of up to 15 reps. Machine loads are approximate. For standing single-leg machine calf raises, we double the logged load to estimate a two-leg lift.'),
+      h('p', { class: 'hint' }, 'Tibialis levels use an estimated scale based on the weight lifted by one foot. All scored muscles count toward comparisons. The overall score still uses the original eight groups.'))),
   ];
 }
 
@@ -4433,7 +6961,7 @@ function flaggedCard(list) {
     h('ul', { class: 'list' }, list.slice(0, 20).map((s) => h('li', {},
       h('span', { class: 'grow' }, h('div', { class: 'text' }, s.exercise), h('div', { class: 'hint' }, `${shortDay(s.day)} · ${s.reps ?? '?'} × ${n1(s.weight)} kg`)),
       h('button', { class: 'btn sm', onclick: () => act(() => api(`/training/flagged/${s.id}`, { method: 'POST' })) }, 'It was right'),
-      h('button', { class: 'btn sm ghost danger', onclick: () => act(() => api(`/exercise/sets/${s.id}`, { method: 'DELETE' })) }, 'Remove'),
+      h('button', { class: 'btn sm ghost danger', onclick: (event) => stageSetRemoval(event, s.exercise + ' set', s.id) }, 'Remove'),
     ))),
     list.length > 20 ? h('p', { class: 'hint' }, `… and ${list.length - 20} more`) : null);
 }
@@ -4465,12 +6993,13 @@ async function exercisePage(id) {
     ],
     format: (val) => (e.bodyweight ? (Math.round(val * 10) / 10 === 0 ? 'BW' : `+${n1(val)}`) : n1(val)),
   });
-  const rows = [...v.sessions].reverse().slice(0, 40);
+  const selected = Number(location.hash.split('/')[2]);
+  const rows = [...v.sessions].reverse().filter((s, i) => i < 40 || s.workoutId === selected);
   return [
     h('div', { class: 'page-head' },
       h('div', {}, h('p', {}, h('a', { href: '#health' }, 'Health'), ' › ', v.day), h('h1', {}, e.name),
         h('p', {}, `${e.sets} × ${e.repMin}–${e.repMax} · step ${n1(e.step)} kg${e.laterSlot ? ' · later slot' : ''}${e.perHand ? ' · per hand' : ''}${e.perSide ? ' · per side' : ''}${e.bodyweight ? ' · weight = added load' : ''}`)),
-      statusBadge(p),
+      statusBadge(p, v.currentLabel !== null),
     ),
     h('div', { class: 'stats' },
       stat('Next time', `${v.suggestedLabel} × ${sug.sets} sets`, sug.setsReason ? sug.setsReason : sug.beat ? `beat ${repsText(sug.beat)}` : sug.verdict ? sug.verdict.message : 'from the plan'),
@@ -4486,19 +7015,97 @@ async function exercisePage(id) {
     h('div', { class: 'grid cols-2', style: { marginTop: '16px' } },
       card('Sessions', `${v.sessions.length} in all`,
         rows.length
-          ? h('table', { class: 'plan-table' },
-              h('thead', {}, h('tr', {}, ['Day', 'Weight', 'Reps', 'Verdict', ''].map((t) => h('th', {}, t)))),
-              h('tbody', {}, rows.map((s) => h('tr', { class: s.copied ? 'faded' : '' },
+          ? h('div', { class: 'table-wrap', tabindex: 0, 'aria-label': 'Session history', role: 'region' }, h('table', { class: 'plan-table session-table' },
+              h('thead', {}, h('tr', {}, ['Day', 'Weight', 'Reps', 'Verdict', '', ''].map((t) => h('th', {}, t)))),
+              h('tbody', {}, rows.map((s) => sessionSetsRow(s, e, v.days, (edit) => h('tr', {
+                class: s.workoutId === selected ? 'is-today' : s.copied ? 'faded' : '', id: 'session-' + s.workoutId,
+              },
                 h('td', {}, shortDay(s.day)),
                 h('td', { class: 'num' }, wLabel(s.weight, e)),
                 h('td', { class: 'num' }, repsText(s.reps)),
                 h('td', {}, verdictBadge(s.verdict)),
                 h('td', { class: 'hint' }, [s.formReset ? 'form reset' : null, s.copied ? 'maybe copied' : null, s.planDayId === null ? 'imported' : null, s.note].filter(Boolean).join(' · ')),
-              ))))
+                h('td', { class: 'row-action' }, edit),
+              ))))))
           : h('p', { class: 'empty' }, 'No sessions yet.')),
       exerciseEditCard(v),
     ),
   ];
+}
+
+/** A session's row in the table, which its Edit button swaps for a form with its day and every set of it. */
+function sessionSetsRow(s, e, days, row) {
+  const name = `${shortDay(s.day)}, ${e.name}`;
+  const button = h('button', { type: 'button', class: 'btn sm', 'aria-label': `Edit ${name}`, onclick: () => open() }, 'Edit');
+  const view = row(button);
+  const unit = e.bodyweight ? 'Added kg' : e.perHand ? 'kg per hand' : e.perSide ? 'kg per side' : 'kg';
+  const open = () => {
+    const removed = [];
+    let sets = [];
+    const list = h('div', { class: 'set-edit-list' });
+    const dayFields = workoutDayFields(s, days);
+    const draw = () => list.replaceChildren(...sets.map((x, i) => {
+      x.label.textContent = `Set ${i + 1}`;
+      x.weight.setAttribute('aria-label', `Set ${i + 1}: ${unit}`);
+      x.reps.setAttribute('aria-label', `Set ${i + 1}: reps`);
+      x.remove.setAttribute('aria-label', `Remove set ${i + 1}`);
+      return x.el;
+    }));
+    const add = (id, weight, reps, flag = null) => {
+      const x = {
+        id, was: [weight, reps], label: h('b', {}),
+        weight: h('input', { type: 'number', step: 'any', min: e.bodyweight ? -500 : 0, max: 1000, inputmode: 'decimal', required: true, class: 'num-in', value: weight }),
+        reps: h('input', { type: 'number', step: 1, min: 0, max: 1000, inputmode: 'numeric', required: true, class: 'num-in', value: reps }),
+        remove: h('button', { type: 'button', class: 'btn icon sm', onclick: () => {
+          if (id !== null) removed.push(id);
+          sets = sets.filter((y) => y !== x);
+          draw();
+        } }, '×'),
+      };
+      x.el = h('div', { class: 'set-edit' }, x.label, x.weight, h('span', { class: 'hint' }, `${unit} ×`), x.reps, h('span', { class: 'hint' }, 'reps'), x.remove,
+        flag === 'outlier' ? h('span', { class: 'hint' }, 'likely typo, not counted') : flag === 'form' ? h('span', { class: 'hint' }, 'form, not counted') : null);
+      sets.push(x);
+      return x;
+    };
+    for (const x of s.sets) add(x.id, x.weight ?? 0, x.reps ?? '', x.flag);
+    const close = () => {
+      form.replaceWith(view);
+      button.focus();
+    };
+    const save = oneAtATime(async (event) => {
+      event.preventDefault();
+      const changed = sets.filter((x) => x.id === null || Number(x.weight.value) !== x.was[0] || x.reps.value !== String(x.was[1]));
+      const move = dayFields.change();
+      if (!changed.length && !removed.length && !move) return close();
+      if (!sets.length && !confirm(`Remove every set of ${name}?`)) return;
+      try {
+        if (move) await api(`/exercise/workouts/${s.workoutId}`, { method: 'PATCH', body: move });
+        if (changed.length || removed.length) await api(`/training/sessions/${s.workoutId}`, { method: 'PUT', body: { exerciseId: e.id, removed, sets: changed.map((x) => ({ id: x.id, weight: Number(x.weight.value), reps: Number(x.reps.value) })) } });
+        say('Session corrected');
+        await render();
+      } catch (error) {
+        handle(error);
+      }
+    });
+    const form = h('tr', { class: 'set-edit-row' }, h('td', { colspan: 6 },
+      h('form', { onsubmit: save, onkeydown: (event) => event.key === 'Escape' && close() },
+        dayFields.el,
+        h('p', { class: 'hint' }, 'The date and plan day are for the whole workout, not only this exercise.'),
+        list,
+        h('div', { class: 'row' },
+          h('button', { type: 'submit', class: 'btn primary sm' }, 'Save'),
+          h('button', { type: 'button', class: 'btn sm', onclick: () => {
+            const last = sets.at(-1);
+            const x = add(null, last ? last.weight.value : s.weight, last ? last.reps.value : '');
+            draw();
+            x.reps.select();
+          } }, 'Add a set'),
+          h('button', { type: 'button', class: 'btn sm', onclick: close }, 'Cancel')))));
+    draw();
+    view.replaceWith(form);
+    sets[0]?.weight.focus();
+  };
+  return view;
 }
 
 function exerciseEditCard(v) {
@@ -4515,7 +7122,8 @@ function exerciseEditCard(v) {
   const perHand = h('input', { type: 'checkbox', checked: e.perHand });
   const perSide = h('input', { type: 'checkbox', checked: e.perSide });
   const aliases = h('input', { type: 'text', value: e.aliases.join(', '), placeholder: 'Other names in your history, comma separated' });
-  const goals = v.checkpoints.map((c) => [c, h('input', { type: 'number', value: c.weight, step: e.step, min: 0, class: 'num-in', 'aria-label': `Goal at ${c.label}` })]);
+  // A tracker started before goalDays existed sends only the checkpoints with a goal.
+  const goals = (v.goalDays ?? v.checkpoints).map((c) => [c, h('input', { type: 'number', value: c.weight, step: e.step, min: 0, class: 'num-in', 'aria-label': `Goal at ${c.label}` })]);
   const save = oneAtATime(async () => {
     try {
       await api(`/training/exercises/${e.id}`, {
@@ -4826,7 +7434,7 @@ function fitbitCard(c) {
   const needsReconnect = !c.connected || c.status?.reconnect || (expires !== null && expires < Date.now());
   return card(
     'Fitbit',
-    needsReconnect ? (c.connected ? 'The sign-in has run out: connect again.' : 'Set up: sign in once to start bringing data in.') : c.status ? `Last synced ${new Date(c.status.at).toLocaleString('en-GB', { weekday: 'short', hour: '2-digit', minute: '2-digit' })}` : 'Connected: the first sync runs shortly.',
+    needsReconnect ? (c.connected ? 'The sign-in has run out: connect again.' : 'Set up: sign in once to start bringing data in.') : c.status ? `${c.status.ok ? 'Last synced' : 'Sync failed'} ${new Date(c.status.at).toLocaleString('en-GB', { weekday: 'short', hour: '2-digit', minute: '2-digit' })}` : 'Connected: the first sync runs shortly.',
     c.status && !c.status.ok && !needsReconnect ? h('p', { class: 'hint', style: { color: 'var(--danger)' } }, c.status.message) : null,
     expires !== null && !needsReconnect ? h('p', { class: 'hint', style: expiringSoon ? { color: 'var(--dawn-ink)' } : {} }, `The sign-in runs out ${new Date(expires).toLocaleString('en-GB', { weekday: 'long', hour: '2-digit', minute: '2-digit' })}, since the Google project is in Testing. Publishing it keeps the sign-in.`) : null,
     h('div', { class: 'row', style: { marginTop: '10px', gap: '8px' } }, needsReconnect || expiringSoon ? h('button', { class: 'btn primary', onclick: connect }, 'Connect') : null, !needsReconnect ? h('button', { class: 'btn', onclick: sync }, 'Sync now') : null),
@@ -4860,7 +7468,10 @@ async function heartView(key) {
           'Sessions',
           'Your time in each zone, for workouts you logged and what the band recorded.',
           v.sessions.length ? v.sessions.map((s) => sessionRow(s, v.max)) : h('p', { class: 'empty' }, 'No sessions on this day.'),
-          v.untimed.length ? h('p', { class: 'hint', style: { marginTop: '8px' } }, `${v.untimed.join(', ')}: give ${v.untimed.length === 1 ? 'it' : 'them'} a start time and minutes in the Log to see zones.`) : null,
+          v.missingTimes?.map((w) => h('div', { class: 'row missing-time' },
+            h('div', { class: 'grow' }, h('strong', {}, w.name),
+              h('div', { class: 'hint' }, w.source === 'manual' ? 'Add a time to match heart readings.' : 'Update timing in the source app.')),
+            timingButton(w))),
         ),
         t?.zones ? card('Zones on this day', 'All the time your heart was in a zone, in and out of workouts.', zoneBar(t.zones, v.max), zoneKey(t.zones, v.max)) : null,
         bandSleepCard(v),
@@ -4893,6 +7504,7 @@ async function healthPage(date) {
         'aria-selected': String(t === tab),
         onclick: () => {
           healthTab = t;
+          syncHealthRoute();
           try {
             localStorage.setItem('raqib.healthTab', t);
           } catch {}
@@ -5289,7 +7901,10 @@ async function proposedPage(arg) {
       }),
     );
 
-    return [tabs, head, weekAims, h('div', { class: 'grid cols-2 pp-gap' }, why ?? h('div'), stats), grid, h('div', { class: 'grid cols-2 pp-gap' }, detail, diff)];
+    const replaced = takenDays.reduce((total, d) => total + d.current, 0);
+    const changes = reviewSection(p.week, 'proposal-' + p.id, 'plan', 'Review changes before applying',
+      kept.length + ' proposed blocks · ' + replaced + ' existing blocks replaced', diff);
+    return [tabs, head, changes, weekAims, h('div', { class: 'grid cols-2 pp-gap' }, why ?? h('div'), stats), grid, detail];
   }
 
   function paint() {
@@ -5439,7 +8054,7 @@ async function morePage() {
       'section',
       { class: 'privacy' },
       h('span', { class: 'ic-box' }, icon('shield')),
-      h('div', {}, h('h2', {}, 'Everything stays on your PC.'), h('p', {}, onPhone ? 'This phone reaches your PC over your home Wi-Fi. Nothing is sent anywhere else.' : 'رقيب has no account and no server.')),
+      h('div', {}, h('h2', {}, 'Recording & connections'), h('p', {}, 'Your journal is stored on the PC. ', h('a', { href: '#settings' }, 'Check recording and sync settings'))),
     ),
   ];
 }
@@ -5572,6 +8187,12 @@ function handle(error) {
 }
 
 function showSignedOut() {
+  lastGap = null;
+  searchNotes.hidden = true;
+  noteJump = null;
+  quickAdd.hidden = true;
+  document.querySelector('.task-dialog')?.close();
+  drafts.clear();
   if (onPhone) return phoneSignIn();
   main.replaceChildren(
     h(
@@ -5593,7 +8214,13 @@ let demoTabs = null;
 const allowed = (page) => !demoTabs || page === 'more' || demoTabs.includes(page === 'exercise' ? 'health' : page);
 
 async function render() {
-  const [page = 'today', date] = location.hash.replace(/^#/, '').split('/');
+  const [page = 'today', date, item] = location.hash.replace(/^#/, '').split('/');
+  const workout = workoutRoute(location.hash, today());
+  if (workout) {
+    healthTab = 'exercise';
+    exerciseView = 'today';
+    trainingDay = workout;
+  }
   if (!allowed(PAGES[page] ? page : 'today')) {
     location.replace(`#${demoTabs[0]}`);
     return;
@@ -5617,6 +8244,22 @@ async function render() {
     if (ticket !== rendering) return;
     main.replaceChildren(...[content].flat(Infinity).filter((node) => node !== null && node !== undefined && node !== false));
     window.scrollTo(0, scroll);
+    if (view === 'exercise' && /^\d+$/.test(item)) {
+      document.getElementById('session-' + item)?.scrollIntoView({ block: 'center' });
+    }
+    if (noteJump?.hash === location.hash) {
+      const source = noteJump.kind === 'project' ? 'project-' + noteJump.date : noteJump.kind;
+      const target = main.querySelector(`[data-source="${source}"]`);
+      noteJump = null;
+      if (target && source.startsWith('task-')) revealTask(target);
+      else if (target) {
+        const section = target.closest('.today-section');
+        if (section) section.open = true;
+        target.tabIndex = -1;
+        target.focus({ preventScroll: true });
+        target.scrollIntoView({ block: 'center' });
+      } else say(source.startsWith('task-') ? 'This task is no longer available.' : 'This note is no longer available.', true);
+    } else noteJump = null;
     if (view !== 'today') proposalBadge();
   } catch (error) {
     if (ticket !== rendering) return;
@@ -5636,16 +8279,34 @@ document.querySelector('[data-foot] b')?.prepend(icon('shield'));
 const tick = () => (document.getElementById('clock').textContent = clock(Date.now()));
 tick();
 setInterval(tick, 15_000);
-// Keep "today" fresh while the window stays open.
+// This read-only endpoint never triggers a sync on window open.
+setInterval(() => {
+  if (!document.hidden && !quickAdd.hidden && !demoTabs) checkPrivacy().catch(handle);
+}, 15_000);
+// Keep today's data fresh while the window stays open.
 setInterval(() => {
   const page = location.hash.replace(/^#/, '').split('/')[0] || 'today';
-  if (page === 'today' && !document.querySelector('input:focus, select:focus, textarea:focus')) render();
+  if (page === 'reminders') main.querySelector('.rem-page')?.refresh().catch(handle);
+  if (page === 'today' && !document.querySelector('dialog[open], .activity-saved, input:focus, select:focus, textarea:focus, .activity-list[open], .gap-card:focus-within, .today-section:focus-within')) render();
 }, 60_000);
 api('/status')
   .then((status) => {
-    if (!status?.demo) return;
+    quickAdd.hidden = false;
+    searchNotes.hidden = false;
+    taskNotes = status.taskNotes === true;
+    taskTargets = status.taskTargets === true;
+    goalTasks = status.goalTasks === true;
+    eveningCarry = status.eveningCarry === true;
+    captureCategories = status.entryCategories ?? [];
+    hasTemplates = status.dayTemplates === true;
+    hasFocusSessions = status.focusSessions === true;
+    eveningSettings = status.settings?.evening;
+    if (!status?.demo) return checkPrivacy();
     demoTabs = status.demo.tabs;
     document.body.classList.add('demo');
+    const statusPill = document.querySelector('.topbar .status');
+    statusPill.title = 'Fictional data. This demo does not record your activity.';
+    showPrivacy({ recording: 'demo', services: [] });
     for (const link of document.querySelectorAll('.nav[data-page]')) link.hidden = !demoTabs.includes(link.dataset.page);
     for (const link of document.querySelectorAll('.tab[data-tab]')) link.hidden = link.dataset.tab !== 'more' && !demoTabs.includes(link.dataset.tab);
     const brand = document.querySelector('.brand');

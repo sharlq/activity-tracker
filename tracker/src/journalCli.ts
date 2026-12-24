@@ -8,7 +8,7 @@ import { existsSync } from 'node:fs';
 import { loadConfig } from './config.ts';
 import { parseLocalDate } from './dates.ts';
 import type { BlockOutcome } from './dayPlan.ts';
-import type { Checkin, CheckinPart, Entry, Goal, GoalResult, PlanBlock, Reminder, Task } from './journal.ts';
+import type { Checkin, CheckinPart, Entry, Goal, GoalResult, PlanBlock, Reminder, ReminderFire, Task } from './journal.ts';
 import { dbPath, id, openJournal, options, parseDay, UsageError } from './cliShared.ts';
 import { EXERCISE_COMMANDS, EXERCISE_USAGE, PLAN_USAGE } from './exerciseCli.ts';
 import { HEALTH_COMMANDS, HEALTH_USAGE } from './healthCli.ts';
@@ -26,6 +26,7 @@ export const JOURNAL_USAGE = `  raqib day [date] [--json]            Your day: s
   raqib unlog <id>                    Remove something you logged
   raqib tasks [date]                  List a day's tasks
   raqib task add "text" [--date D]    Add a task (also: task done|undo|rm <id>)
+  raqib task done <id> --amount N     Finish a task linked to a project, adding N to its progress (0: none)
   raqib checkin [morning|evening] --mood 1-5 --energy 1-5 [--note "..."] [--date D]
                                       How you feel (default: morning before 15:00, else evening)
   raqib goals [date]                  List a day's goals
@@ -35,7 +36,7 @@ export const JOURNAL_USAGE = `  raqib day [date] [--json]            Your day: s
                                       Plan a block (also: plan rm <id>, plan copy <from> [--to D])
   raqib sleep [date]                  The night you woke from that day: logged or estimated
   raqib week [date] [--json]          The weekly review for the week (Monday to Sunday) holding that date
-  raqib reminders                     List reminders
+  raqib reminders [date]              List reminders, and when you pressed Done on each that day
   raqib remind add "text" --every 1h [--from 09:00 --until 22:00] [--days mon,tue]
   raqib remind add "text" --at 09:00,21:00 [--days ...]
                                       Add a reminder (also: remind on|off|rm <id>)
@@ -145,6 +146,8 @@ const reminderLine = (r: Reminder, now: number) => {
   const next = r.enabled ? nextSlot(r.schedule, Math.max(now, r.lastFiredAt ?? 0)) : null;
   return `  #${r.id}  ${r.enabled ? 'on ' : 'off'}  ${r.text}  (${describeSchedule(r.schedule)}${next ? `; next ${dayKey(next) === dayKey(now) ? clock(next) : `${new Date(next).toLocaleDateString('en-GB', { weekday: 'short' })} ${clock(next)}`}` : ''})`;
 };
+
+export const fireLine = (f: ReminderFire) => `        ${clock(f.slot)}  ${f.doneAt === null ? 'Done not pressed' : `Done pressed at ${clock(f.doneAt)}${dayKey(f.doneAt) === dayKey(f.slot) ? '' : ` on ${dayKey(f.doneAt)}`}`}`;
 
 async function day(args: string[]): Promise<number> {
   const { flags, rest } = options(args, [], ['json']);
@@ -279,8 +282,33 @@ function task(args: string[]): number {
       console.log(`Added:\n${taskLine(journal.addTask(parseDay(values['date']), text))}`);
       return 0;
     }
-    if (action === 'done' || action === 'undo') {
-      const updated = journal.updateTask(id(rest[0]), { done: action === 'done' });
+    if (action === 'done') {
+      const { values, rest: [taskId] } = options(rest, ['amount']);
+      const current = journal.task(id(taskId));
+      if (!current) throw new UsageError(`There is no task #${taskId}.`);
+      const t = current.target;
+      const given = values['amount'];
+      if (t && t.amount === null && current.doneAt === null) {
+        // Only the user knows how much of the project this task was, so ask, as the window does.
+        const progress = t.total === null ? (t.done ? 'done' : 'not done yet') : `${t.done} of ${t.total} ${t.unit ?? ''}`.trim();
+        const about = `Task #${current.id} counts towards ${t.project} · ${t.title} (${progress})`;
+        const most = t.status === 'active' ? Math.max(0, (t.total ?? 1) - t.done) : 0;
+        if (given === undefined) {
+          throw new UsageError(`${about}. Say how much it added: task done ${current.id} --amount N (${t.total === null ? '1 ticks it off' : `up to ${most}`}, 0 leaves the project as it is).`);
+        }
+        const amount = /^\d+$/.test(given) ? Number(given) : NaN;
+        if (!(amount <= most)) throw new UsageError(`${about}. --amount must be a whole number from 0 to ${most}.`);
+        const counted = journal.completeLinkedTask(current.id, t.linkId, amount, { ...t });
+        if (!counted) throw new UsageError('The task or its project just changed, or it was moved to another day. Check it and try again.');
+        console.log(`${taskLine(counted)}\n${amount ? `Counted for ${t.project} · ${t.title}.` : 'Project progress left as it was.'}`);
+        return 0;
+      }
+      if (given !== undefined) throw new UsageError(`--amount is for an open task linked to a project that hasn't been counted. Task #${current.id} isn't one.`);
+      console.log(taskLine(journal.updateTask(current.id, { done: true }) as Task));
+      return 0;
+    }
+    if (action === 'undo') {
+      const updated = journal.updateTask(id(rest[0]), { done: false });
       if (!updated) throw new UsageError(`There is no task #${rest[0]}.`);
       console.log(taskLine(updated));
       return 0;
@@ -290,17 +318,22 @@ function task(args: string[]): number {
       console.log(ok ? `Removed task #${rest[0]}.` : `There is no task #${rest[0]}.`);
       return ok ? 0 : 1;
     }
-    throw new UsageError('Usage: raqib task add "text" | task done <id> | task undo <id> | task rm <id>');
+    throw new UsageError('Usage: raqib task add "text" | task done <id> [--amount N] | task undo <id> | task rm <id>');
   } finally {
     journal.close();
   }
 }
 
-function reminders(): number {
+function reminders(args: string[]): number {
+  const key = parseDay(args[0]);
+  const from = parseLocalDate(key) as number;
+  const to = shiftByDays(from, 1);
   const journal = openJournal();
   try {
     const list = journal.reminders();
-    console.log(list.length ? list.map((r) => reminderLine(r, Date.now())).join('\n') : 'No reminders yet.');
+    const fires = journal.reminderFires(from, to);
+    const lines = list.flatMap((r) => [reminderLine(r, Date.now()), ...fires.filter((f) => f.reminderId === r.id).map(fireLine)]);
+    console.log(lines.length ? lines.join('\n') : 'No reminders yet.');
     return 0;
   } finally {
     journal.close();

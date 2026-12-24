@@ -85,6 +85,43 @@ describe('exercise routes in the window', () => {
     assert.equal((await call<ExerciseView>(`/exercise?date=${TODAY}`)).json.workouts.length, 0);
   });
 
+  it('edits linked timeline time once and invalidates readings from the old interval', async () => {
+    const { json: w } = await call('/exercise/workouts', 'POST', { day: TODAY, name: 'Legs' });
+    const patch = (body: object) => call('/exercise/workouts/' + w.id, 'PATCH', body);
+    const start = NOW - 60 * 60000;
+    const timing = { start, minutes: 2, addToTimeline: true };
+    assert.equal((await patch(timing)).status, 200);
+    assert.equal((await patch(timing)).status, 200);
+    assert.equal(journal.entriesBetween(start, NOW).length, 1);
+    journal.wearable.saveWorkoutHeart({ workoutId: w.id, start, end: start + 120000, totalKcal: 100, activeKcal: null, avgHr: 150, maxHr: 175, zones: null });
+    journal.wearable.saveDays([{ day: TODAY, totalKcal: null, activeKcal: null, steps: null, restingHr: null, hrvMs: null, zones: null,
+      series: { start, step: 60, bpm: [160, 170, 100, 110, 180] } }]);
+    assert.equal((await patch({ start: start + 120000 })).status, 200);
+    const entries = journal.entriesBetween(start, NOW);
+    assert.deepEqual(entries.map((e) => [e.start, e.end]), [[start + 120000, start + 240000]]);
+    assert.equal(journal.wearable.workoutHearts(TODAY, TODAY).size, 0);
+    const view = (await call<ExerciseView>('/exercise?date=' + TODAY)).json;
+    assert.equal(view.hearts[w.id]?.avgHr, 105);
+    assert.equal(view.hearts[w.id]?.maxHr, 110);
+    journal.addEntry({ start, end: start + 60000, category: 'exercise', label: 'Already logged' });
+    assert.equal((await patch({ start })).status, 409);
+    assert.equal(journal.workout(w.id)?.start, start + 120000);
+    assert.equal(journal.entriesBetween(start, NOW).length, 2);
+  });
+
+  it('protects the timing of synced sessions and never duplicates manually logged exercise', async () => {
+    const start = NOW - 1800000;
+    journal.addEntry({ start, end: NOW, category: 'exercise', label: 'Gym' });
+    for (const source of ['gym', 'band', 'manual']) {
+      const w = journal.addWorkout({ day: TODAY, name: 'Upper', source, externalId: null, kind: 'strength', minutes: null, start: null, calories: null, note: null });
+      const patch = (body: object) => call('/exercise/workouts/' + w.id, 'PATCH', body);
+      assert.equal((await patch({ start, minutes: 30, addToTimeline: true })).status, 409);
+      assert.equal(journal.workout(w.id)?.start, null);
+      assert.equal((await patch({ start, minutes: 30 })).status, source === 'manual' ? 200 : 409);
+    }
+    assert.equal(journal.entriesBetween(start, NOW).length, 1);
+  });
+
   it('turns away what does not fit', async () => {
     assert.equal((await call('/exercise/workouts', 'POST', { day: TODAY, name: '' })).status, 400);
     assert.equal((await call('/exercise/workouts', 'POST', { day: TODAY, name: 'Swim', kind: 'yoga' })).status, 400);

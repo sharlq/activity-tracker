@@ -60,6 +60,65 @@ export interface WeekTotals {
 const average = (values: number[]): Average | null =>
   values.length === 0 ? null : { value: values.reduce((a, b) => a + b, 0) / values.length, days: values.length };
 
+export const measures = {
+  focusMs: (d: DayFigures) => d.activeMs > 0 ? d.focusMs : null,
+  sleepMs: (d: DayFigures) => d.sleep.night ? d.sleep.totalMs : null,
+  mood: (d: DayFigures) => d.mood,
+  energy: (d: DayFigures) => d.energy,
+  phoneMs: (d: DayFigures) => d.phoneMs > 0 ? d.phoneMs : null,
+};
+export interface Experiment {
+  id: number;
+  week: string;
+  title: string;
+  metric: keyof typeof measures;
+  dates: Record<string, 'tried' | 'skipped' | null>;
+}
+
+/** Use only completed, explicitly tried days with a reading on both dates. */
+export function trialResults(trial: Experiment, days: DayFigures[], before: DayFigures[], today: string) {
+  const read = measures[trial.metric];
+  const pairs = days.flatMap((day, i) => {
+    const other = before[i];
+    if (trial.dates[day.date] !== 'tried' || !day.past || day.date >= today || !other) return [];
+    return [{ day: day.date, baseline: other.date, current: read(day), previous: other.past ? read(other) : null }];
+  });
+  const matched = pairs.filter((p) => p.current !== null && p.previous !== null);
+  return {
+    pairs, current: average(matched.map((p) => p.current!)), previous: average(matched.map((p) => p.previous!)),
+    missing: pairs.length - matched.length,
+    unanswered: Object.entries(trial.dates).filter(([date, answer]) => date < today && answer === null).length,
+  };
+}
+
+/** Both arrays start on Monday. Match each measure independently so a missing
+ * check-in doesn't erase a perfectly good focus day. Skip the unfinished day. */
+export function matchedWeekdays(days: readonly DayFigures[], before: readonly DayFigures[], today: string) {
+  const complete = days.filter((d) => d.past && d.date < today);
+  function pair(read: (day: DayFigures) => number | null) {
+    const current: number[] = [];
+    const previous: number[] = [];
+    days.forEach((d, index) => {
+      const other = before[index];
+      if (!d.past || d.date >= today || !other?.past) return;
+      const a = read(d);
+      const b = read(other);
+      if (a === null || b === null) return;
+      current.push(a);
+      previous.push(b);
+    });
+    return { current: average(current), previous: average(previous) };
+  }
+  return {
+    completedDays: complete.length,
+    focusMs: pair(measures.focusMs),
+    sleepMs: pair(measures.sleepMs),
+    mood: pair(measures.mood),
+    energy: pair(measures.energy),
+    phoneMs: pair(measures.phoneMs),
+  };
+}
+
 function spreadOf(values: number[]): { minutes: number; spread: number } | null {
   if (values.length === 0) return null;
   const mean = values.reduce((a, b) => a + b, 0) / values.length;
@@ -76,7 +135,7 @@ function minutesAfter(ms: number, dayStart: number): number {
 export function weekTotals(days: readonly DayFigures[], dayStarts: readonly number[]): WeekTotals {
   const past = days.filter((d) => d.past);
   const used = past.filter((d) => d.activeMs > 0);
-  const nights = days.map((d, i) => ({ night: d.sleep.night, start: dayStarts[i] as number })).filter((n) => n.night !== null);
+  const nights = days.map((d, i) => ({ night: d.past ? d.sleep.night : null, start: dayStarts[i] as number })).filter((n) => n.night !== null);
   const sum = (pick: (d: DayFigures) => number) => past.reduce((s, d) => s + pick(d), 0);
   return {
     activeMs: average(used.map((d) => d.activeMs)),
@@ -84,7 +143,7 @@ export function weekTotals(days: readonly DayFigures[], dayStarts: readonly numb
     distractionMs: average(used.map((d) => d.distractionMs)),
     // Only days you logged the phone: a day without an answer isn't a day without the phone.
     phoneMs: average(past.filter((d) => d.phoneMs > 0).map((d) => d.phoneMs)),
-    sleepMs: average(days.filter((d) => d.sleep.night !== null).map((d) => d.sleep.totalMs)),
+    sleepMs: average(past.filter((d) => d.sleep.night !== null).map((d) => d.sleep.totalMs)),
     mood: average(past.flatMap((d) => (d.mood === null ? [] : [d.mood]))),
     energy: average(past.flatMap((d) => (d.energy === null ? [] : [d.energy]))),
     bedtime: spreadOf(nights.map((n) => minutesAfter(n.night!.start, n.start))),

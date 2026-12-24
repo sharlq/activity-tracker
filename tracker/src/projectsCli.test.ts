@@ -3,6 +3,7 @@ import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, it } from 'node:test';
+import { Journal } from './journal.ts';
 import { runJournalCommand } from './journalCli.ts';
 import { dayKey } from './planner.ts';
 import { bar, parseAmount } from './projectsCli.ts';
@@ -125,5 +126,33 @@ describe('project commands', () => {
     assert.match(result.text, /Review notes/);
     writeFileSync(file, JSON.stringify({ subtasks: [{ id: 1, targets: { [addDays(today, 1)]: 61 } }] }));
     assert.match((await run('project', 'plan', '1', '--file', file)).error, /only 60 pages left/);
+  });
+
+  it('asks how much a linked task added before finishing it, and counts it once', async () => {
+    const journal = new Journal(join(dir, 'data.db'));
+    try {
+      const day = dayKey(Date.now());
+      const p = journal.addProject({ name: 'Exam' });
+      const slides = journal.addSubtask(p.id, { title: 'Slides', total: 20, unit: 'slides' })!;
+      const link = () => String(journal.addLinkedTask(day, 'Read', Date.now(), null, slides.id)?.id);
+      const a = link();
+      const asked = await run('task', 'done', a);
+      assert.notEqual(asked.code, 0);
+      assert.match(asked.error, /Exam · Slides \(0 of 20 slides\).*--amount N/);
+      assert.equal(journal.task(Number(a))?.doneAt, null);
+      assert.notEqual((await run('task', 'done', a, '--amount', '21')).code, 0);
+      assert.equal((await run('task', 'done', a, '--amount', '5')).code, 0);
+      assert.equal(journal.subtask(slides.id)?.done, 5);
+      await run('task', 'undo', a);
+      assert.equal((await run('task', 'done', a)).code, 0);
+      assert.equal(journal.subtask(slides.id)?.done, 5);
+      const b = link();
+      assert.equal((await run('task', 'done', b, '--amount', '0')).code, 0);
+      assert.equal(journal.subtask(slides.id)?.done, 5);
+      assert.ok(journal.task(Number(b))?.doneAt);
+      const plain = String(journal.addTask(day, 'Plain').id);
+      assert.notEqual((await run('task', 'done', plain, '--amount', '1')).code, 0);
+      assert.equal((await run('task', 'done', plain)).code, 0);
+    } finally { journal.close(); }
   });
 });

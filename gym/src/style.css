@@ -217,7 +217,9 @@ body.has-dock #timer { padding-bottom: 12px; border-radius: 18px 18px 0 0; }
 #toast.act.show { transform: translate(-50%, 0); pointer-events: auto; }
 body.resting #toast.act { bottom: calc(var(--dock-h, 0px) + 112px); }
 .toast-act { appearance: none; border: 0; border-radius: 8px; background: var(--accent); color: var(--on-accent); font: 700 15px/1 var(--font-ui); padding: 0 14px; min-height: 40px; cursor: pointer; }
-body.offline .top::before { content: 'No signal: sets will send when it’s back'; display: block; padding: 8px 12px; border-radius: 10px; background: var(--dawn-soft); color: var(--dawn-ink); font-size: 14px; }
+.sync-status { overflow-wrap: anywhere; }
+.sync-failure { margin-top: 8px; border-top: 1px solid currentColor; padding-top: 8px; }
+.sync-failure .btn { margin: 6px 4px 0 0; }
 
 /* Plans */
 .stack { display: grid; gap: 12px; grid-template-columns: minmax(0, 1fr); }
@@ -298,28 +300,39 @@ select.field { appearance: auto; }
 .bal-fill.ok { background: var(--accent); }
 .bal-msg { margin: 0; }
 
-/* Body figure (bodyFigure.ts): a grey body, unscored muscles pale, scored ones one hue, lighter to darker as the level rises. */
-:root { --bf-body: #cfcac0; --bf-shade: #b9b3a7; --bf-core: #f7f5f0; --bf-edge: #5f584e; --bf-fibre: rgba(70, 60, 50, 0.3); --bf-l0: #d6ebe6; --bf-l1: #b8ded7; --bf-l2: #8fcbc1; --bf-l3: #4fa99c; --bf-l4: #1b8478; --bf-l5: #0b5c55; }
+/* Front and back share one drawing and the score colours in strength.ts. */
+:root { --bf-body: #d8dcd6; --bf-core: #eef0eb; --bf-edge: #7c8b86; --bf-l0: #d6ebe6; --bf-l1: #b8ded7; --bf-l2: #8fcbc1; --bf-l3: #4fa99c; --bf-l4: #1b8478; --bf-l5: #0b5c55; }
 @media (prefers-color-scheme: dark) {
-  :root:not([data-theme='light']) { --bf-body: #313b39; --bf-shade: #283130; --bf-core: #4a5653; --bf-edge: #0c1110; --bf-fibre: rgba(0, 0, 0, 0.32); --bf-l0: #2c4844; --bf-l1: #1f5e56; --bf-l2: #1e7a70; --bf-l3: #22998b; --bf-l4: #3cc7b6; --bf-l5: #9af0e4; }
+  :root:not([data-theme='light']) { --bf-body: #33413f; --bf-core: #52605d; --bf-edge: #81918b; --bf-l0: #2c4844; --bf-l1: #1f5e56; --bf-l2: #1e7a70; --bf-l3: #22998b; --bf-l4: #3cc7b6; --bf-l5: #9af0e4; }
 }
-.body-figure { display: block; width: 100%; max-width: 420px; height: auto; margin: 0 auto; }
-.bf-body { fill: var(--bf-body); stroke: var(--bf-edge); stroke-width: 2.4; stroke-linejoin: round; }
+.figure-wrap { container-type: inline-size; }
+.body-figure { display: block; width: 100%; max-width: 420px; height: auto; margin: 0 auto; stroke-linejoin: round; }
+.bf-body, .bf-head { fill: var(--bf-body); stroke: var(--bf-edge); stroke-width: 1.8; }
+.bf-head { stroke-width: .85; }
 .bf-skin { fill: var(--bf-body); }
-.bf-body ellipse, .bf-head { stroke-width: 1.2; }
-.bf-line { fill: none; stroke: var(--bf-edge); stroke-width: 0.7; stroke-linecap: round; }
-.bf-shade { fill: var(--bf-shade); }
-.bf-core { fill: var(--bf-core); stroke: var(--bf-edge); stroke-width: 0.7; }
-.bf-fx { pointer-events: none; }
-.bf-fib { stroke: var(--bf-fibre); stroke-width: 0.45; }
-.bf-m { stroke: var(--bf-edge); stroke-width: 0.8; cursor: pointer; transition: opacity 0.15s; }
+.bf-line { fill: none; stroke: var(--bf-edge); stroke-width: .75; stroke-linecap: round; opacity: .65; }
+.bf-ground { fill: var(--ink); opacity: .07; }
+.bf-core { fill: var(--bf-core); stroke: var(--bf-edge); stroke-width: .55; stroke-opacity: .5; }
+.bf-fx, .bf-line, .bf-leader, .bf-dot { pointer-events: none; }
+.bf-m { stroke: var(--bf-edge); stroke-width: .8; cursor: pointer; transition: opacity .15s; }
 .bf-none { fill: var(--bf-core); stroke-dasharray: 2.5 1.5; }
 .bf-l0 { fill: var(--bf-l0); } .bf-l1 { fill: var(--bf-l1); } .bf-l2 { fill: var(--bf-l2); }
 .bf-l3 { fill: var(--bf-l3); } .bf-l4 { fill: var(--bf-l4); } .bf-l5 { fill: var(--bf-l5); }
-/* The picked group keeps its own thin outline; the rest fade back so it stands out. */
-.bf-m.bf-on { stroke: var(--bf-edge); stroke-width: 1; }
-.body-figure:has(.bf-on) .bf-m:not(.bf-on), .body-figure:has(.bf-on) .bf-fx { opacity: 0.4; }
-.bf-label { fill: var(--ink-muted); font-size: 12px; letter-spacing: 0.06em; text-transform: uppercase; }
+.bf-m.bf-on { stroke: var(--ink); stroke-width: 1.25; }
+.body-figure:has(.bf-on) .bf-m:not(.bf-on) { opacity: .48; }
+.bf-label { fill: var(--ink-muted); font-size: 11px; font-weight: 600; letter-spacing: .14em; text-transform: uppercase; }
+.bf-callout { display: none; }
+@container (width < 700px) { .bf-num { transform: none; } }
+@supports not (container-type: inline-size) { .bf-num { transform: none; } }
+.bf-dot { fill: var(--ink-muted); stroke: var(--panel); stroke-width: 1.2; }
+.bf-name { fill: var(--ink-muted); font-size: 14px; cursor: pointer; }
+.bf-leader { stroke: var(--ink-muted); stroke-width: .95; fill: none; opacity: .65; }
+.bf-score:has(.bf-on) .bf-name, .bf-score:has(.bf-on) .bf-dot { fill: var(--accent-ink); font-weight: 700; }
+.bf-score:has(.bf-on) .bf-leader { stroke: var(--accent-ink); stroke-width: 1.6; opacity: 1; }
+@container (min-width: 700px) {
+  .body-figure { overflow: visible; }
+  .bf-callout { display: inline; }
+}
 .figure-legend .bf-key, .bf-legend .bf-key { width: 12px; height: 12px; border: 0; border-radius: 3px; }
 .bf-key.bf-none { background: transparent; border: 1px dashed var(--ink-muted); }
 .bf-key.bf-l0 { background: var(--bf-l0); } .bf-key.bf-l1 { background: var(--bf-l1); } .bf-key.bf-l2 { background: var(--bf-l2); }

@@ -3,23 +3,31 @@
 // The engine is the PC's own (tracker/src/trainingPlan.ts), run on the cloud's data.
 import { ConvexError, v } from 'convex/values';
 import type { Doc } from './_generated/dataModel';
-import type { MutationCtx } from './_generated/server';
+import type { MutationCtx, QueryCtx } from './_generated/server';
 import { mutation, query } from './_generated/server';
 import { checkGymKey } from './access';
 import { set } from './schema';
+import { preferences, scoreReport } from './strength';
+import type { Summary } from './lib/summary';
+import { invalidateReports, report, saveReport } from './lib/reports';
 import { nextNum } from './lib/nums';
-import { activePlan, loadAll, planExerciseOf, planOfDay, sourceOf } from './lib/source';
+import { activePlan, loadTraining, planExerciseOf, planOfDay, sourceOf } from './lib/source';
 import { minutesOf, pickPrevious, summarize } from './lib/summary';
-import { groupedOrder, supersetInfo } from './lib/supersets';
-import { nextPlanDay, todayView } from '../../tracker/src/trainingPlan.ts';
+import { viewOf } from './lib/today';
 
 const day = v.string();
 const isDay = (d: string) => /^\d{4}-\d{2}-\d{2}$/.test(d);
 
 
+function requirePhoneOwner(w: Doc<'workouts'>): void {
+  if (w.origin !== 'gym') throw new ConvexError('This workout started on the PC. Continue it there or choose another plan day.');
+  if (w.deletedByPc) throw new ConvexError('This workout was deleted on the PC.');
+}
+
 async function workoutByNum(ctx: MutationCtx, num: number): Promise<Doc<'workouts'>> {
   const w = await ctx.db.query('workouts').withIndex('by_num', (q) => q.eq('num', num)).unique();
   if (!w || w.deleted) throw new ConvexError('no such workout');
+  requirePhoneOwner(w);
   return w;
 }
 
@@ -32,91 +40,97 @@ export const ping = query({
   },
 });
 
-/** Today's plan day in the active plan: the asked one, else the one already started that date, else the next in the rotation. */
+const todayArgs = { key: v.string(), date: day, dayNum: v.optional(v.number()) };
+function checkDay(key: string, date: string) {
+  checkGymKey(key);
+  if (!isDay(date)) throw new ConvexError('date must look like 2026-11-15');
+}
+
+async function historyBefore(ctx: QueryCtx, date: string) {
+  return ctx.db.query('workouts').withIndex('by_day', q => q.lt('day', date))
+    .filter(q => q.neq(q.field('deleted'), true)).collect();
+}
+
+async function onDay(ctx: QueryCtx, date: string) {
+  return ctx.db.query('workouts').withIndex('by_day', q => q.eq('day', date))
+    .filter(q => q.neq(q.field('deleted'), true)).collect();
+}
+
+// Kept for installed clients and the PC parity check. Updated clients subscribe separately.
 export const today = query({
-  args: { key: v.string(), date: day, dayNum: v.optional(v.number()) },
+  args: todayArgs,
   handler: async (ctx, { key, date, dayNum }) => {
-    checkGymKey(key);
-    if (!isDay(date)) throw new ConvexError('date must look like 2026-11-15');
-    const data = await loadAll(ctx);
-    const plan = activePlan(data);
-    const plans = [...data.plans].sort((a, b) => a.createdAt - b.createdAt).map((p) => ({ num: p.num, name: p.name, active: p.num === plan?.num }));
-    if (!plan) return { kind: 'no plan' as const, plans };
-    const source = sourceOf(data, plan.num);
-    const dayIds = new Set(source.planDays().map((d) => d.id));
-    const started = data.workouts.filter((w) => w.day === date && w.planDayNum !== null && dayIds.has(w.planDayNum)).sort((a, b) => a.num - b.num).at(-1)?.planDayNum ?? null;
-    const next = nextPlanDay(source);
-    const id = (dayNum !== undefined && dayIds.has(dayNum) ? dayNum : null) ?? started ?? next;
-    if (id === null) return { kind: 'empty plan' as const, plan: { num: plan.num, name: plan.name }, plans };
-    const view = todayView(source, date, id);
-    if (!view) throw new ConvexError('no such plan day');
-    const workout = view.workoutId === null ? null : data.workouts.find((w) => w.num === view.workoutId) ?? null;
-    const rest = new Map(data.exercises.map((e) => [e.num, e.restSeconds]));
-    // Supersets on this day: their members come together, A1 then A2, and rest after each round.
-    const dayDocs = data.exercises.filter((e) => e.dayNum === view.day.id && e.active).sort((a, b) => a.position - b.position || a.num - b.num);
-    const supersets = supersetInfo(dayDocs, data.supersets.filter((g) => g.dayNum === view.day.id));
-    // How hard each set felt (RPE), which the engine's view of a set doesn't carry.
-    const rpeOf = new Map((workout?.sets ?? []).map((s) => [s.num, s.rpe]));
-    // When Skip/Done ended the rest after a set.
-    const restEndOf = new Map((workout?.sets ?? []).map((s) => [s.num, s.restEnd ?? null]));
-    return {
-      kind: 'day' as const,
-      plan: { num: plan.num, name: plan.name },
-      plans,
-      date,
-      day: view.day,
-      days: view.days,
-      next,
-      started,
-      workout: workout ? { num: workout.num, start: workout.start, end: workout.end, sets: workout.sets.length } : null,
-      exercises: groupedOrder(view.exercises, (x) => x.state.exercise.id, supersets).map(({ state, logged, now }) => ({
-        num: state.exercise.id,
-        name: state.exercise.name,
-        note: state.exercise.note,
-        sets: state.suggestion.sets,
-        planSets: state.rule.sets,
-        setsReason: state.suggestion.setsReason,
-        repMin: state.rule.repMin,
-        repMax: state.rule.repMax,
-        step: state.rule.step,
-        bodyweight: !!state.rule.bodyweight,
-        perHand: !!state.rule.perHand,
-        perSide: !!state.rule.perSide,
-        laterSlot: state.rule.laterSlot,
-        restSeconds: rest.get(state.exercise.id) ?? 90,
-        superset: supersets.get(state.exercise.id) ?? null,
-        suggested: state.suggestion.weight,
-        suggestedLabel: state.suggestedLabel,
-        beat: state.suggestion.beat,
-        last: state.suggestion.last ? { day: state.suggestion.last.day, weight: state.suggestion.last.weight, reps: state.suggestion.last.reps } : null,
-        lastVerdict: state.suggestion.verdict?.message ?? null,
-        threshold: state.suggestion.threshold,
-        lowestOk: state.suggestion.lowestOk,
-        progress: state.progress,
-        flags: state.flags,
-        logged: logged.map((s) => ({ ...s, rpe: rpeOf.get(s.id) ?? null, restEnd: restEndOf.get(s.id) ?? null })),
-        now: now ? { kind: now.kind, message: now.message } : null,
-      })),
+    checkDay(key, date);
+    const [prior, live] = await Promise.all([historyBefore(ctx, date), onDay(ctx, date)]);
+    return viewOf(await loadTraining(ctx, [...prior, ...live]), date, dayNum);
+  },
+});
+
+/** One historical read, shared across plan-day switches. Never depends on today's sets. */
+export const recommendations = query({
+  args: { key: v.string(), date: day },
+  handler: async (ctx, { key, date }) => {
+    checkDay(key, date);
+    const data = await loadTraining(ctx, await historyBefore(ctx, date));
+    const base = viewOf(data, date);
+    if (base.kind !== 'day') return { base, alternatives: [], plan: null };
+    const alternatives = base.days.filter(d => d.id !== base.day.id).map(d => viewOf(data, date, d.id, base.next));
+    // Only the active plan rules are needed to evaluate new sets on the phone.
+    const ids = new Set(base.days.map(d => d.id));
+    const plan = {
+      plans: data.plans.filter(p => p.num === base.plan.num),
+      days: data.days.filter(d => ids.has(d.num)),
+      exercises: data.exercises.filter(e => e.active && ids.has(e.dayNum)),
+      supersets: data.supersets.filter(g => ids.has(g.dayNum)),
     };
+    return { base, alternatives, plan };
+  },
+});
+
+/** This is the only subscription invalidated by logging a set or ending rest. */
+export const activeWorkout = query({
+  args: { key: v.string(), date: day },
+  handler: async (ctx, { key, date }) => {
+    checkDay(key, date);
+    return (await onDay(ctx, date)).filter(w => w.planDayNum !== null).map(w => ({
+      ...w, note: null, externalId: null, logs: [], calories: null,
+    }));
   },
 });
 
 /** One set of a planned exercise, into that date's workout for its plan day (started by the first set). */
 export const logSet = mutation({
-  args: { key: v.string(), date: day, exerciseNum: v.number(), weight: v.number(), reps: v.number(), at: v.number() },
-  handler: async (ctx, { key, date, exerciseNum, weight, reps, at }) => {
+  args: {
+    key: v.string(), date: day, exerciseNum: v.number(), weight: v.number(), reps: v.number(), at: v.number(),
+    requestId: v.optional(v.string()), dayNum: v.optional(v.number()), expectedWorkout: v.optional(v.number()),
+  },
+  handler: async (ctx, { key, date, exerciseNum, weight, reps, at, requestId, dayNum, expectedWorkout }) => {
     checkGymKey(key);
+    // The receipt lookup, set insertion and receipt write share one Convex transaction.
+    if (requestId !== undefined) {
+      if (!/^[a-zA-Z0-9-]{16,64}$/.test(requestId)) throw new ConvexError('Invalid set request id');
+      const saved = await ctx.db.query('setReceipts').withIndex('by_request', (q) => q.eq('requestId', requestId)).unique();
+      if (saved) return { workoutNum: saved.workoutNum, setNum: saved.setNum };
+    }
     if (!isDay(date)) throw new ConvexError('date must look like 2026-11-15');
     if (!Number.isFinite(weight) || weight < -500 || weight > 1000) throw new ConvexError('weight must be from 0 to 1000 kg');
     if (!Number.isInteger(reps) || reps < 0 || reps > 1000) throw new ConvexError('reps must be a whole number');
     const doc = await ctx.db.query('planExercises').withIndex('by_num', (q) => q.eq('num', exerciseNum)).unique();
     if (!doc) throw new ConvexError('no such plan exercise');
     const e = planExerciseOf(doc);
+    if (dayNum !== undefined && (dayNum !== e.dayId || !e.active)) throw new ConvexError('This exercise changed. Check the plan before retrying.');
     const now = Date.now();
-    let workout = (await ctx.db.query('workouts').withIndex('by_day', (q) => q.eq('day', date)).collect())
-      .filter((w) => w.planDayNum === e.dayId && !w.deleted)
+    const sessions = (await ctx.db.query('workouts').withIndex('by_day', (q) => q.eq('day', date)).collect())
+      .filter((w) => w.planDayNum === e.dayId);
+    let workout = sessions.filter((w) => !w.deleted)
       .sort((a, b) => a.num - b.num)[0];
-    if (!workout) {
+    if ((expectedWorkout !== undefined && expectedWorkout !== workout?.num)
+      || (requestId && !workout && sessions.some((w) => w.deletedByPc && w.updatedAt >= at))) {
+      throw new ConvexError('The original workout was removed. Check your history before retrying.');
+    }
+    if (workout) {
+      requirePhoneOwner(workout);
+    } else {
       const planDay = await ctx.db.query('planDays').withIndex('by_num', (q) => q.eq('num', e.dayId)).unique();
       const id = await ctx.db.insert('workouts', {
         num: await nextNum(ctx), day: date, start: at, end: null, name: planDay?.name ?? 'Workout', kind: 'strength', minutes: null, calories: null,
@@ -135,6 +149,8 @@ export const logSet = mutation({
     };
     // A set after "Finish" opens the workout again.
     await ctx.db.patch(workout._id, { sets: [...workout.sets, set], end: null, minutes: null, updatedAt: now });
+    await invalidateReports(ctx, workout.day);
+    if (requestId) await ctx.db.insert('setReceipts', { requestId, workoutNum: workout.num, setNum: num });
     return { workoutNum: workout.num, setNum: num };
   },
 });
@@ -145,12 +161,13 @@ export const endRest = mutation({
   handler: async (ctx, { key, date, at }) => {
     checkGymKey(key);
     if (!isDay(date)) throw new ConvexError('date must look like 2026-11-15');
-    const workouts = (await ctx.db.query('workouts').withIndex('by_day', (q) => q.eq('day', date)).collect()).filter((w) => !w.deleted && w.end === null);
+    const workouts = (await ctx.db.query('workouts').withIndex('by_day', (q) => q.eq('day', date)).collect()).filter((w) => w.origin === 'gym' && !w.deleted && w.end === null);
     let latest: { w: Doc<'workouts'>; num: number; at: number } | null = null;
     for (const w of workouts) for (const s of w.sets) if (s.at !== null && s.at <= at && (!latest || s.at > latest.at)) latest = { w, num: s.num, at: s.at };
     if (!latest) return null;
     const { w, num } = latest;
     await ctx.db.patch(w._id, { sets: w.sets.map((s) => (s.num === num ? { ...s, restEnd: at } : s)), updatedAt: Date.now() });
+    await invalidateReports(ctx, w.day);
     return { workoutNum: w.num, setNum: num };
   },
 });
@@ -167,6 +184,7 @@ export const deleteSet = mutation({
     const sets = w.sets.filter((s) => s.num !== setNum).map((s) => (s.exercise === gone.exercise ? { ...s, setNo: ++n } : s));
     // A workout started here and emptied again was a mistake: it goes, so the day is free again.
     await ctx.db.patch(w._id, { sets, updatedAt: Date.now(), ...(!sets.length && w.origin === 'gym' ? { deleted: true } : {}) });
+    await invalidateReports(ctx, w.day);
     // The set as it was, so Undo can put it back.
     return gone;
   },
@@ -180,9 +198,11 @@ export const restoreSet = mutation({
     // An emptied workout was marked deleted: Undo brings it back too.
     const w = await ctx.db.query('workouts').withIndex('by_num', (q) => q.eq('num', workoutNum)).unique();
     if (!w) throw new ConvexError('no such workout');
+    requirePhoneOwner(w);
     if (w.sets.some((s) => s.num === back.num)) return;
     const sets = w.sets.map((s) => (s.exercise === back.exercise && s.setNo >= back.setNo ? { ...s, setNo: s.setNo + 1 } : s));
     await ctx.db.patch(w._id, { sets: [...sets, back], deleted: false, updatedAt: Date.now() });
+    await invalidateReports(ctx, w.day);
   },
 });
 
@@ -209,6 +229,7 @@ export const editSet = mutation({
           },
     );
     await ctx.db.patch(w._id, { sets, updatedAt: Date.now() });
+    await invalidateReports(ctx, w.day);
     return { weight: old.weight, reps: old.reps, rpe: old.rpe };
   },
 });
@@ -233,6 +254,38 @@ export const finish = mutation({
     if (!w.sets.length) throw new ConvexError('Log a set first');
     const done = { ...w, end };
     await ctx.db.patch(w._id, { end, minutes: minutesOf(done), updatedAt: Date.now() });
+    await invalidateReports(ctx, w.day);
+  },
+});
+
+async function recap(ctx: QueryCtx, workoutNum: number, prepare?: MutationCtx) {
+  const w = await ctx.db.query('workouts').withIndex('by_num', q => q.eq('num', workoutNum)).unique();
+  if (!w || w.deleted) throw new ConvexError('no such workout');
+  const data = await loadTraining(ctx, []);
+  const plan = planOfDay(data, w.planDayNum)?.num ?? activePlan(data)?.num ?? null;
+  const planSource = sourceOf(data, plan);
+  // Changes to aliases, goals or exercise rules can alter even an old recap.
+  const context = JSON.stringify([1, planSource.planDays(), planSource.planExercises()]);
+  const key = 'summary-' + workoutNum;
+  const cached = await report<Summary>(ctx, key, w.day, context);
+  if (cached) return { result: cached, w };
+  data.workouts = await ctx.db.query('workouts').withIndex('by_day', q => q.lte('day', w.day))
+    .filter(q => q.neq(q.field('deleted'), true)).collect();
+  const source = sourceOf(data, plan);
+  const previous = pickPrevious(source, w, data.workouts);
+  const result = summarize(source, w, previous, previous ? (previous.minutes ?? minutesOf(previous)) : null);
+  if (prepare && w.end !== null) await saveReport(prepare, key, w.day, context, result);
+  return { result, w, workouts: data.workouts };
+}
+
+// Run separately from finish so a report failure can never undo a saved workout.
+// Reuse the same history read for the strength trend and the recap.
+export const prepareReports = mutation({
+  args: { key: v.string(), workoutNum: v.number(), ...preferences },
+  handler: async (ctx, { key, workoutNum, standards = 'men', bodyweight }) => {
+    checkGymKey(key);
+    const { w, workouts } = await recap(ctx, workoutNum, ctx);
+    if (workouts && w.end !== null) await scoreReport(ctx, w.day, standards, bodyweight, { ctx, workouts });
   },
 });
 
@@ -240,13 +293,7 @@ export const summary = query({
   args: { key: v.string(), workoutNum: v.number() },
   handler: async (ctx, { key, workoutNum }) => {
     checkGymKey(key);
-    const data = await loadAll(ctx);
-    const w = data.workouts.find((x) => x.num === workoutNum);
-    if (!w) throw new ConvexError('no such workout');
-    // Read against the plan the workout was done in, even if another is active now.
-    const source = sourceOf(data, planOfDay(data, w.planDayNum)?.num ?? activePlan(data)?.num ?? null);
-    const previous = pickPrevious(source, w, data.workouts);
-    return summarize(source, w, previous, previous ? (previous.minutes ?? minutesOf(previous)) : null);
+    return (await recap(ctx, workoutNum)).result;
   },
 });
 

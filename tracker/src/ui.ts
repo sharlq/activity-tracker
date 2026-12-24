@@ -34,6 +34,7 @@ import { trainingRoutes } from './uiTraining.ts';
 import { projectRoutes } from './uiProjects.ts';
 import { proposalRoutes } from './uiProposals.ts';
 import type { PhoneAccess } from './phone.ts';
+import type { privacyControls } from './privacy.ts';
 import { phoneRequests } from './phone.ts';
 import type { Category, DayFigures, Gap, LoggedDistraction, Report, Segment, Sleep, WeekTotals } from './report/index.ts';
 import {
@@ -42,6 +43,9 @@ import {
   findGaps,
   loadCategories,
   loggedDistraction,
+  matchedWeekdays,
+  measures,
+  trialResults,
   mondayOf,
   nightWindow,
   observations,
@@ -55,6 +59,13 @@ const STATIC_FILES: Record<string, string> = {
   '/ui': 'index.html',
   '/ui/': 'index.html',
   '/ui/app.js': 'app.js',
+  '/ui/reminder.js': 'reminder.js',
+  '/ui/bell.png': 'bell.png',
+  '/ui/drop.png': 'drop.png',
+  '/ui/eye.png': 'eye.png',
+  '/ui/pill.png': 'pill.png',
+  '/ui/stretch.png': 'stretch.png',
+  '/ui/today.js': 'today.js',
   '/ui/style.css': 'style.css',
   '/ui/icon.svg': 'icon.svg',
   // The design's typefaces, bundled so the window works offline (SIL Open Font License, see ui/fonts).
@@ -69,6 +80,7 @@ const CONTENT_TYPES: Record<string, string> = {
   '.js': 'text/javascript; charset=utf-8',
   '.css': 'text/css; charset=utf-8',
   '.svg': 'image/svg+xml',
+  '.png': 'image/png',
   '.woff2': 'font/woff2',
 };
 const SECURITY_HEADERS = {
@@ -83,6 +95,7 @@ const PAGES = new Set(['more', 'today', 'morning', 'evening', 'back', 'week', 'p
 
 /** Activities you might log for time away from the PC, besides the screen categories. */
 export const LIFE_CATEGORIES = ['sleep', 'in bed', 'sleep routine', 'pre shower', 'shower', 'post shower', 'meal', 'exercise', 'errand', 'commute', 'social', 'rest', 'prayer', 'chores', 'study'];
+const entryCategories = [...LIFE_CATEGORIES, ...CATEGORIES.filter((c) => c !== 'idle')];
 
 export function cookieValue(token: string): string {
   return createHash('sha256').update(`raqib-ui:${token}`).digest('hex');
@@ -179,6 +192,8 @@ export interface UiDeps {
   hostNames?: readonly string[];
   /** Opening the window from a phone on the home network (phone.ts); absent in the demo. */
   phone?: PhoneAccess;
+  privacy?: ReturnType<typeof privacyControls>;
+  onWindowOpen?: () => void;
   /** Brings in the band's data now (googleHealth.ts); absent when Fitbit sync is off. */
   syncFitbit?: (why: string, gapMs?: number) => Promise<void> | null;
 }
@@ -207,6 +222,8 @@ export interface DayView {
   goals: Goal[];
   /** The day's planned blocks, and how the day measured up to them so far. */
   plan: PlanBlock[];
+  planChanges: ReturnType<Journal['planChanges']>;
+  experiment: ReturnType<Journal['experiment']>;
   planComparison: PlanComparison;
   /** Morning and evening, whichever you've done. */
   checkins: Checkin[];
@@ -257,7 +274,10 @@ export async function buildDay(
   const report = buildReport({ kind: 'day', from, to, events, claudeSessions, categories, games, audio, screens, entries });
   const settings = readSettings(deps.journal);
   const segments = toSegments(events, categories, games);
-  const gaps = until > from ? findGaps(segments, entries, from, until, settings.gaps.minMinutes * 60_000) : [];
+  // Private intervals only suppress gap questions. They never become entries,
+  // contribute to logged time, or change activity and plan comparisons.
+  const gaps = until > from ? findGaps(segments, [...entries, ...deps.journal.privateTimesBetween(from, until)],
+    from, until, settings.gaps.minMinutes * 60_000) : [];
   const sumOf = (list: string[]) => report.totals.filter((t) => list.includes(t.category)).reduce((s, t) => s + t.ms, 0);
   const logged = loggedDistraction(entries, segments, categories.distraction, from, to);
 
@@ -296,6 +316,8 @@ export async function buildDay(
     goals: deps.journal.goals(date),
     plan,
     planComparison: comparePlan(plan, segments, entries, now, categories.focus),
+    planChanges: deps.journal.planChanges(date),
+    experiment: deps.journal.experiment(mondayOf(date)),
     checkins: deps.journal.checkins(date),
     learned: deps.journal.learning(date),
     sleep,
@@ -303,7 +325,7 @@ export async function buildDay(
     focusByHour,
     focus: categories.focus,
     distraction: categories.distraction,
-    entryCategories: [...LIFE_CATEGORIES, ...CATEGORIES.filter((c) => c !== 'idle')],
+    entryCategories,
   };
 }
 
@@ -365,6 +387,10 @@ export interface WeekView {
   totals: WeekTotals;
   /** The week before, for comparison. */
   previous: WeekTotals;
+  matched: ReturnType<typeof matchedWeekdays>;
+  experiment: ReturnType<Journal['experiment']>;
+  upcoming: ReturnType<Journal['experiment']>;
+  results: ReturnType<typeof trialResults> | null;
   observations: string[];
   categories: { category: string; ms: number }[];
   /** Sites, apps, and games in distraction categories, most time first. */
@@ -413,7 +439,9 @@ export async function buildWeek(deps: Pick<UiDeps, 'journal' | 'dbPath' | 'confi
   const current = await weekDays(deps, monday, now);
   const before = await weekDays(deps, addDays(monday, -7), now);
   const days = current.views.map(figuresOf);
+  const previousDays = before.views.map(figuresOf);
   const totals = weekTotals(days, current.starts);
+  const experiment = deps.journal.experiment(monday);
 
   const byCategory = new Map<string, number>();
   const distractions = new Map<string, number>();
@@ -432,7 +460,11 @@ export async function buildWeek(deps: Pick<UiDeps, 'journal' | 'dbPath' | 'confi
     now,
     days,
     totals,
-    previous: weekTotals(before.views.map(figuresOf), before.starts),
+    previous: weekTotals(previousDays, before.starts),
+    matched: matchedWeekdays(days, previousDays, dayKey(now)),
+    experiment,
+    upcoming: deps.journal.experiment(addDays(monday, 7)),
+    results: experiment ? trialResults(experiment, days, previousDays, dayKey(now)) : null,
     observations: observations(days, totals),
     categories: ranked(byCategory).map(([category, ms]) => ({ category, ms })),
     distractions: ranked(distractions).slice(0, 8).map(([name, ms]) => ({ name, ms })),
@@ -531,9 +563,12 @@ function entryBody(body: unknown) {
 /** A planned block from the window: its times must fall on its day, or run on past midnight. */
 export function planBody(body: unknown, existing?: PlanBlock) {
   const raw = (body ?? {}) as Record<string, unknown>;
+  const fixed = raw['fixed'] ?? existing?.fixed;
+  if (fixed !== undefined && typeof fixed !== 'boolean') throw new HttpError(400, 'Fixed must be true or false');
   const blockDay = existing?.day ?? day(raw['day']);
   const block = {
     day: blockDay,
+    ...(fixed === undefined ? {} : { fixed }),
     start: raw['start'] === undefined && existing ? existing.start : time(raw['start'], 'start'),
     end: raw['end'] === undefined && existing ? existing.end : time(raw['end'], 'end'),
     label: raw['label'] === undefined && existing ? existing.label : text(raw['label'], 'What you plan to do', 200),
@@ -616,6 +651,11 @@ function id(match: RegExpExecArray): number {
   return Number(match[1]);
 }
 
+function targetId(value: unknown): number {
+  if (typeof value !== 'number' || !Number.isSafeInteger(value) || value <= 0) throw new HttpError(400, 'Choose a valid target');
+  return value;
+}
+
 export function createUi(deps: UiDeps) {
   const now = deps.now ?? Date.now;
   const { journal } = deps;
@@ -635,12 +675,40 @@ export function createUi(deps: UiDeps) {
     let m: RegExpExecArray | null;
 
     if (method === 'GET' && route === '/day') {
-      return send(response, 200, await buildDay(deps, url.searchParams.get('date') ?? dayKey(now()), now()));
+      const date = url.searchParams.get('date') ?? dayKey(now());
+      const view = await buildDay(deps, date, now());
+      return send(response, 200, { ...view, openWorkouts: journal.openWorkouts(date),
+        lastCheckin: date === dayKey(now()) ? journal.lastCheckinBefore(date) : null,
+        breakPauseUntil: journal.breakPauseUntil(now()),
+        privateTimes: journal.privateTimesBetween(view.from, view.to),
+        quickNotes: journal.quickNotes(date, url.searchParams.get('pending') === '1' && date === dayKey(now())) });
     }
     if (method === 'GET' && route === '/status') {
-      return send(response, 200, { now: now(), today: dayKey(now()), settings: readSettings(journal), demo: deps.demo ?? null, onPhone: phoneRequests.has(request) });
+      deps.onWindowOpen?.();
+      return send(response, 200, { now: now(), today: dayKey(now()), settings: readSettings(journal), demo: deps.demo ?? null, onPhone: phoneRequests.has(request), taskNotes: true, taskTargets: true, dayTemplates: true, focusSessions: true, goalTasks: true, eveningCarry: true, entryCategories });
     }
 
+    if (route === '/privacy') {
+      const phone = phoneRequests.has(request);
+      const controls = deps.demo ? undefined : deps.privacy;
+      if (method === 'PUT') {
+        if (phone || !controls) throw new HttpError(403, 'Change privacy controls on the recording PC');
+        const body = ((await readJson(request)) ?? {}) as Record<string, unknown>;
+        const service = body['service'];
+        const minutes = body['minutes'];
+        if (service === 'recording' && typeof minutes === 'number' && [0, 15, 30, 60, 120].includes(minutes)) {
+          controls.pauseFor(minutes);
+        } else if ((service === 'gym' || service === 'fitbit' || service === 'orders') && typeof body['enabled'] === 'boolean') {
+          if (body['enabled'] && !controls.status().services.some((s) => s.name === service && s.configured)) throw new HttpError(409, 'Set up this connection on the PC first');
+          controls.switchService(service, body['enabled']);
+        } else throw new HttpError(400, 'Invalid privacy control');
+      } else if (method !== 'GET') throw new HttpError(405, 'Unsupported method');
+      const access = deps.phone?.status();
+      return send(response, 200, {
+        ...(controls?.status() ?? { recording: deps.demo ? 'demo' : 'unknown', until: null, services: [] }),
+        editable: !!controls && !phone, phone: access?.listening ? 'On' : access?.enabled ? 'Unavailable' : 'Off',
+      });
+    }
     if (route === '/phone' || route.startsWith('/phone/')) {
       if (phoneRequests.has(request)) throw new HttpError(403, 'connect and remove phones on the PC');
       const phone = deps.phone;
@@ -656,7 +724,69 @@ export function createUi(deps: UiDeps) {
       throw new HttpError(404, 'not found');
     }
 
-    if (method === 'POST' && route === '/entries') return send(response, 201, journal.addEntry(entryBody(await readJson(request)), now()));
+    if (method === 'POST' && route === '/private-times') {
+      const body = ((await readJson(request)) ?? {}) as Record<string, unknown>;
+      const start = time(body['start'], 'start');
+      const end = time(body['end'], 'end');
+      const at = now();
+      if (!Number.isSafeInteger(start) || !Number.isSafeInteger(end) || start < 0 || end <= start || end > at ||
+          dayKey(start) !== dayKey(end - 1)) throw new HttpError(400, 'Choose a past interval within one day');
+      const duplicate = journal.privateTimesBetween(start, end).find((item) => item.start === start && item.end === end);
+      if (duplicate) return send(response, 200, duplicate);
+      const view = await buildDay(deps, dayKey(start), at, { claude: false });
+      const available = view.gaps.some((gap) => gap.start <= start && end <= gap.end);
+      const saved = available ? journal.markPrivate(start, end) : null;
+      if (!saved) throw new HttpError(409, 'That time is no longer in an open gap. Refresh the day and check the times.');
+      const { replay, ...interval } = saved;
+      return send(response, replay ? 200 : 201, interval);
+    }
+    if (method === 'DELETE' && (m = /^\/private-times\/(\d+)$/.exec(route))) {
+      return send(response, journal.reopenPrivate(id(m)) ? 204 : 404);
+    }
+    if (method === 'POST' && route === '/entries/past') {
+      const entry = entryBody(await readJson(request));
+      const at = now();
+      if (!Number.isSafeInteger(entry.start) || !Number.isSafeInteger(entry.end) || entry.start < 0 || entry.end > at) {
+        throw new HttpError(400, 'Choose an activity that has already ended');
+      }
+      if (entry.category && !entryCategories.includes(entry.category)) throw new HttpError(400, 'Choose a listed category');
+      const saved = journal.logPastActivity(entry, at);
+      if (!saved) throw new HttpError(409, 'That time overlaps a logged activity. Check the time log or change the times.');
+      return send(response, saved.created === null ? 200 : 201, { ...saved.entry, created: saved.created });
+    }
+    if (method === 'POST' && route === '/entries') {
+      const result = journal.logEntry(entryBody(await readJson(request)), now());
+      return send(response, 201, { ...result.entry, created: result.created });
+    }
+    if (method === 'POST' && (route === '/entries/split' || route === '/entries/split/undo')) {
+      const body = (await readJson(request) ?? {}) as Record<string, unknown>;
+      const parts = body['parts'];
+      if (!Array.isArray(parts) || parts.length !== 2) throw new HttpError(400, 'A split requires two activities');
+      const first = entryBody(parts[0]);
+      const second = entryBody(parts[1]);
+      if (first.end !== second.start || second.end - first.start > 36 * 3600_000) {
+        throw new HttpError(400, 'Choose a single split time inside the gap');
+      }
+      if (route === '/entries/split/undo') {
+        const a = parts[0].id;
+        const b = parts[1].id;
+        if (!Number.isSafeInteger(a) || !Number.isSafeInteger(b) || a === b) throw new HttpError(400, 'Invalid split entries');
+        if (!journal.undoSplit([{ ...first, id: a }, { ...second, id: b }], time(body['created'], 'created'))) {
+          throw new HttpError(409, 'A split entry changed or was removed. Check the time log before undoing.');
+        }
+        return send(response, 204);
+      }
+      const saved = journal.logSplit([first, second], now());
+      if (!saved) throw new HttpError(409, 'Another entry overlaps this gap. Refresh and check your time log.');
+      return send(response, saved.created === null ? 200 : 201, saved);
+    }
+    if (method === 'POST' && (m = /^\/entries\/(\d+)\/undo$/.exec(route))) {
+      const body = (await readJson(request) ?? {}) as Record<string, unknown>;
+      if (!journal.undoEntry({ ...entryBody(body), id: id(m) }, time(body['created'], 'created'))) {
+        throw new HttpError(409, 'Entry changed or removed. Check logged time before making changes.');
+      }
+      return send(response, 204);
+    }
     if ((m = /^\/entries\/(\d+)$/.exec(route))) {
       if (method === 'PUT') {
         const entry = entryBody(await readJson(request));
@@ -667,17 +797,70 @@ export function createUi(deps: UiDeps) {
     }
 
     if (method === 'POST' && route === '/tasks') {
-      const body = (await readJson(request)) as Record<string, unknown>;
-      return send(response, 201, journal.addTask(day(body['day']), text(body['text'], 'Task', 300), now()));
+      const body = ((await readJson(request)) ?? {}) as Record<string, unknown>;
+      const note = clearableText(body['resumeNote'], 'Resume note', 240);
+      const date = day(body['day']);
+      const title = text(body['text'], 'Task', 300);
+      const task = body['subtaskId'] == null ? journal.addTask(date, title, now(), note)
+        : journal.addLinkedTask(date, title, now(), note ?? null, targetId(body['subtaskId']));
+      if (!task) throw new HttpError(409, 'That project target is no longer available. Choose another target.');
+      return send(response, 201, task);
+    }
+    if (method === 'PUT' && (m = /^\/tasks\/(\d+)\/target$/.exec(route))) {
+      const body = ((await readJson(request)) ?? {}) as Record<string, unknown>;
+      const previous = body['linkId'] === null ? null : targetId(body['linkId']);
+      const task = journal.linkTask(id(m), previous, body['subtaskId'] === null ? null : targetId(body['subtaskId']));
+      if (!task) throw new HttpError(409, 'The task or target changed. Refresh the day and try again.');
+      return send(response, 200, task);
+    }
+    if (method === 'POST' && (m = /^\/tasks\/(\d+)\/complete$/.exec(route))) {
+      const body = ((await readJson(request)) ?? {}) as Record<string, unknown>;
+      const amount = body['amount'];
+      if (typeof amount !== 'number' || !Number.isSafeInteger(amount) || amount < 0 || amount > 1_000_000) {
+        throw new HttpError(400, 'Use a whole number from 0 to 1,000,000');
+      }
+      const task = journal.completeLinkedTask(id(m), targetId(body['linkId']), amount, body, now());
+      if (!task) throw new HttpError(409, 'The task or project progress changed. Refresh the day before counting this task.');
+      return send(response, 200, task);
+    }
+    if (method === 'GET' && route === '/tasks/targets') {
+      const options = journal.projects('active').flatMap((project) => journal.subtasks(project.id)
+        .filter((s) => s.done < (s.total ?? 1))
+        .map((s) => ({ id: s.id, project: project.name, title: s.title, total: s.total, done: s.done, unit: s.unit })));
+      return send(response, 200, options);
+    }
+    if (method === 'GET' && route === '/tasks/later') return send(response, 200, journal.laterTasks());
+    if (method === 'POST' && (m = /^\/tasks\/(\d+)\/schedule$/.exec(route))) {
+      const body = ((await readJson(request)) ?? {}) as Record<string, unknown>;
+      const from = day(body['from']);
+      const today = dayKey(now());
+      if (from > today || (from === today && body['later'] === true)) throw new HttpError(400, 'Choose an unfinished task from today or earlier');
+      if (body['later'] === true) {
+        if (!journal.deferTask(id(m), from)) throw new HttpError(409, 'This task is no longer available');
+        return send(response, 204);
+      }
+      const to = day(body['to']);
+      if (to < today || to <= from) throw new HttpError(400, 'Choose a later date');
+      if (journal.focusSession(now())?.taskId === id(m)) throw new HttpError(409, 'End the focus session before moving this task');
+      const title = body['title'] === undefined ? undefined : text(body['title'], 'Next step', 300);
+      const task = journal.scheduleTask(id(m), from, to, title, now());
+      if (!task) throw new HttpError(409, 'Check whether the task is already scheduled or completed');
+      return send(response, 201, task);
     }
     if (method === 'POST' && route === '/tasks/carry') {
       const body = (await readJson(request)) as Record<string, unknown>;
       return send(response, 200, journal.carryOver(day(body['from']), day(body['to']), now()));
     }
     if ((m = /^\/tasks\/(\d+)$/.exec(route))) {
+      if (method === 'GET') {
+        const task = journal.task(id(m));
+        if (!task) throw new HttpError(404, 'no such task');
+        return send(response, 200, task);
+      }
       if (method === 'PATCH') {
         const body = (await readJson(request)) as Record<string, unknown>;
-        const change: { text?: string; done?: boolean } = {};
+        const change: { text?: string; done?: boolean; resumeNote?: string | null } = {};
+        if (body['resumeNote'] !== undefined) change.resumeNote = clearableText(body['resumeNote'], 'Resume note', 240);
         if (body['text'] !== undefined) change.text = text(body['text'], 'Task', 300);
         if (body['done'] !== undefined) {
           if (typeof body['done'] !== 'boolean') throw new HttpError(400, 'done must be true or false');
@@ -690,6 +873,63 @@ export function createUi(deps: UiDeps) {
       if (method === 'DELETE') return send(response, journal.deleteTask(id(m)) ? 204 : 404);
     }
 
+    if (route === '/break-pause' && (method === 'POST' || method === 'DELETE')) {
+      const until = method === 'POST' ? now() + 3600000 : null;
+      journal.set('state.breakPauseUntil', until);
+      return send(response, 200, { until });
+    }
+    if (route === '/focus' && method === 'GET') return send(response, 200, { session: journal.focusSession(now()) });
+    if (route === '/focus' && method === 'POST') {
+      const raw = ((await readJson(request)) ?? {}) as Record<string, unknown>;
+      const minutes = raw['minutes'];
+      const taskId = raw['taskId'];
+      if (typeof taskId !== 'number' || !Number.isSafeInteger(taskId) ||
+          (minutes !== null && (typeof minutes !== 'number' || !Number.isInteger(minutes) || minutes < 1 || minutes > 240))) {
+        throw new HttpError(400, 'Choose a task and a duration from 1 to 240 minutes or open-ended');
+      }
+      const session = journal.startFocus(taskId, minutes, now());
+      if (!session) throw new HttpError(409, 'Check that the task is open and no session is running');
+      return send(response, 201, session);
+    }
+    if (method === 'DELETE' && (m = /^\/focus\/([a-f0-9]{24})$/.exec(route))) {
+      return send(response, journal.stopFocus(m[1] as string) ? 204 : 404);
+    }
+    if (route === '/templates' && method === 'GET') return send(response, 200, journal.dayTemplates());
+    if (route === '/templates' && method === 'POST') {
+      const raw = ((await readJson(request)) ?? {}) as Record<string, unknown>;
+      const result = journal.saveTemplate(text(raw['name'], 'Template name', 60), day(raw['day']));
+      if (result.error) throw new HttpError(409, result.error);
+      return send(response, 201, result);
+    }
+    if ((m = /^\/templates\/(\d+)$/.exec(route))) {
+      if (method === 'DELETE') return send(response, journal.deleteTemplate(id(m)) ? 204 : 404);
+      if (method === 'GET' || method === 'POST') {
+        const date = day(url.searchParams.get('day'));
+        let selected: number[] | undefined;
+        if (method === 'POST') {
+          const raw = ((await readJson(request)) ?? {}) as Record<string, unknown>;
+          const indices = raw['selected'];
+          if (!Array.isArray(indices) || !indices.length || !indices.every((i) => Number.isSafeInteger(i) && i >= 0)) throw new HttpError(400, 'Select blocks to add');
+          selected = [...new Set<number>(indices)];
+        }
+        const preview = journal.useTemplate(id(m), date, selected, now());
+        if (!preview) throw new HttpError(404, 'Template no longer exists');
+        return send(response, 200, preview);
+      }
+    }
+    if ((m = /^\/plan\/(\d+)\/adjust$/.exec(route)) && (method === 'POST' || method === 'PUT')) {
+      const body = ((await readJson(request)) ?? {}) as Record<string, unknown>;
+      const expected = method === 'PUT' ? text(body['version'], 'Preview', 64) : undefined;
+      const start = time(body['start'], 'Start');
+      const tomorrow = body['tomorrow'] == null ? null : time(body['tomorrow'], 'Tomorrow');
+      const result = journal.adjustPlan(id(m), start, tomorrow, now(), expected);
+      if (result.error) throw new HttpError(409, result.error);
+      return send(response, 200, result);
+    }
+    if (method === 'POST' && (m = /^\/plan-changes\/(\d+)\/undo$/.exec(route))) {
+      if (!journal.undoPlanChange(id(m), now())) throw new HttpError(409, 'The plan changed or the block ended. Check the times before editing.');
+      return send(response, 204);
+    }
     if (method === 'GET' && route === '/plan') {
       const date = day(url.searchParams.get('date') ?? dayKey(now()));
       return send(response, 200, { day: date, blocks: journal.planBlocks(date) });
@@ -715,10 +955,63 @@ export function createUi(deps: UiDeps) {
       if (method === 'DELETE') return send(response, journal.deletePlanBlock(id(m)) ? 204 : 404);
     }
 
+    if (method === 'POST' && route === '/experiments') {
+      const body = ((await readJson(request)) ?? {}) as Record<string, unknown>;
+      const dates = body['dates'];
+      const metric = body['metric'];
+      const week = day(body['week']);
+      const today = dayKey(now());
+      if (week !== mondayOf(today) && week !== addDays(mondayOf(today), 7)) throw new HttpError(400, 'Choose this week or next week');
+      if (typeof metric !== 'string' || !Object.hasOwn(measures, metric)) throw new HttpError(400, 'Choose a measure');
+      if (!Array.isArray(dates) || !dates.length || dates.length > 7 || new Set(dates).size !== dates.length ||
+          dates.some((d) => day(d) < today || mondayOf(d) !== week)) throw new HttpError(400, 'Choose available days in that week');
+      const trial = journal.scheduleExperiment(week, text(body['title'], 'Experiment', 200), metric as keyof typeof measures, dates);
+      if (!trial) throw new HttpError(409, 'There is already an experiment for that week.');
+      return send(response, 201, trial);
+    }
+    if ((m = /^\/experiments\/(\d+)$/.exec(route))) {
+      if (method === 'DELETE') return send(response, journal.cancelExperiment(id(m)) ? 204 : 404);
+      if (method === 'PATCH') {
+        const body = ((await readJson(request)) ?? {}) as Record<string, unknown>;
+        const date = day(body['date']);
+        const answer = body['answer'];
+        if (date > dayKey(now()) || (answer !== null && answer !== 'tried' && answer !== 'skipped')) throw new HttpError(400, 'Choose a valid result for today or earlier');
+        const trial = journal.answerExperiment(mondayOf(date), id(m), date, answer);
+        if (!trial) throw new HttpError(409, 'This experiment is no longer scheduled for that day.');
+        return send(response, 200, trial);
+      }
+    }
     if (method === 'GET' && route === '/week') {
       return send(response, 200, await buildWeek(deps, url.searchParams.get('date') ?? dayKey(now()), now()));
     }
 
+    if (method === 'POST' && route === '/quick-notes') {
+      const body = ((await readJson(request)) ?? {}) as Record<string, unknown>;
+      const kind = body['kind'];
+      if (kind !== 'idea' && kind !== 'note') throw new HttpError(400, 'Choose Idea or Note');
+      const requestId = text(body['requestId'], 'Request ID', 64);
+      const saved = journal.addQuickNote(kind, text(body['text'], 'Note', 2000), requestId, now());
+      if (!saved) throw new HttpError(409, 'This request was already saved with different text');
+      return send(response, 201, saved);
+    }
+    if ((m = /^\/quick-notes\/(\d+)$/.exec(route))) {
+      if (method === 'PATCH') {
+        const body = ((await readJson(request)) ?? {}) as Record<string, unknown>;
+        if (typeof body['reviewed'] !== 'boolean') throw new HttpError(400, 'Choose a review status');
+        return send(response, journal.reviewQuickNote(id(m), body['reviewed']) ? 204 : 404);
+      }
+      if (method === 'DELETE') return send(response, journal.deleteQuickNote(id(m)) ? 204 : 404);
+    }
+    if (method === 'POST' && route === '/notes/search') {
+      const body = ((await readJson(request)) ?? {}) as Record<string, unknown>;
+      const query = text(body['query'], 'Search', 120);
+      const from = body['from'] ? day(body['from']) : '0000-01-01';
+      const to = body['to'] ? day(body['to']) : '9999-12-31';
+      const offset = body['offset'] ?? 0;
+      if (from > to) throw new HttpError(400, 'Choose an end date on or after the start date');
+      if (typeof offset !== 'number' || !Number.isSafeInteger(offset) || offset < 0) throw new HttpError(400, 'Invalid page');
+      return send(response, 200, journal.searchNotes(query, from, to, offset));
+    }
     if (method === 'PUT' && route === '/checkins') {
       const body = (await readJson(request)) as Record<string, unknown>;
       const change: { mood?: number | null; energy?: number | null; note?: string | null } = {};
@@ -740,6 +1033,15 @@ export function createUi(deps: UiDeps) {
     if (method === 'POST' && route === '/goals') {
       const body = (await readJson(request)) as Record<string, unknown>;
       return send(response, 201, journal.addGoal(day(body['day']), text(body['text'], 'Goal', 200), now()));
+    }
+    if (method === 'PUT' && (m = /^\/goals\/(\d+)\/task$/.exec(route))) {
+      const body = ((await readJson(request)) ?? {}) as Record<string, unknown>;
+      const expected = body['previous'];
+      const choice = body['taskId'];
+      const valid = (value: unknown): value is number | null => value === null || (typeof value === 'number' && Number.isSafeInteger(value) && value > 0);
+      if (!valid(expected) || (choice !== 'new' && !valid(choice))) throw new HttpError(400, 'Choose a task');
+      if (!journal.setGoalTask(id(m), day(body['day']), expected, choice, now())) throw new HttpError(409, 'Task or goal changed. Refresh and try again.');
+      return send(response, 204);
     }
     if ((m = /^\/goals\/(\d+)$/.exec(route))) {
       if (method === 'PATCH') {
@@ -766,7 +1068,11 @@ export function createUi(deps: UiDeps) {
       return send(response, 200, journal.setReview(week, change, now()));
     }
 
-    if (method === 'GET' && route === '/reminders') return send(response, 200, journal.reminders().map((r) => reminderView(r, now())));
+    if (method === 'GET' && route === '/reminders') {
+      const from = parseLocalDate(dayKey(now())) as number;
+      const fires = journal.reminderFires(from, shiftByDays(from, 1));
+      return send(response, 200, journal.reminders().map((r) => ({ ...reminderView(r, now()), today: fires.filter((f) => f.reminderId === r.id) })));
+    }
     if (method === 'POST' && route === '/reminders') {
       const body = (await readJson(request)) as Record<string, unknown>;
       const reminder = journal.addReminder(text(body['text'], 'Reminder', 200), schedule(body['schedule']), body['enabled'] !== false, now());
@@ -842,7 +1148,7 @@ export function createUi(deps: UiDeps) {
     if (await trainingRoutes(journal, method, route, url, request, response, dayKey(now()), now())) return;
     const jobFor = (date: string) => jobWindow(readSettings(journal), parseLocalDate(date) as number);
     if (await proposalRoutes(journal, method, route, request, response, dayKey(now()), now(), jobFor)) return;
-    if (await projectRoutes(journal, method, route, url, request, response, dayKey(now()), (date) => pcTimeOn(deps, date))) return;
+    if (await projectRoutes(journal, method, route, url, request, response, dayKey(now()), (date) => pcTimeOn(deps, date), now)) return;
 
     throw new HttpError(404, 'not found');
   };

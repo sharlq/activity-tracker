@@ -26,7 +26,7 @@ const USAGE = `رقيب (Raqib), your activity tracker. Usage:
   raqib purge --before YYYY-MM-DD     Permanently delete events that ended before that day
   raqib backup                        Copy the database now (one is also made each day)
   raqib token                         Show the API port and token for the extensions
-  raqib gym-sync [--replace-plan]     Send the plan and workouts to the gym app now (also done at start)
+  raqib gym-sync [--full] [--replace-plan]    Sync changes now (automatic at 23:55 local time)
   raqib fitbit [status]               The Fitbit band: connected or not, last sync, today's numbers
   raqib fitbit connect                Sign in to Google Health in the browser (once; again if it runs out)
   raqib fitbit sync [--days 14]       Bring in the band's data now (also every half hour)
@@ -55,6 +55,7 @@ async function run(): Promise<number> {
   const { readAudioSessions } = await import('./win32Audio.ts');
   const { microphoneUsers } = await import('./win32Mic.ts');
   const { windowsNotifier } = await import('./notify.ts');
+  const { registerDoneButton } = await import('./reminderDone.ts');
   const { openUrl } = await import('./launch.ts');
   const { startService } = await import('./service.ts');
   const { EXIT_ALREADY_RUNNING } = await import('./supervisor.ts');
@@ -74,6 +75,14 @@ async function run(): Promise<number> {
   // A stop request left over from when nothing was running must not stop us now.
   takeStopRequest(dataDir());
 
+  const recordDone = await registerDoneButton(dataDir(), process.execPath, fileURLToPath(import.meta.url)).then(
+    () => true,
+    (error: unknown) => {
+      logger.error('Reminders will not record when Done is pressed', error);
+      return false;
+    },
+  );
+
   const shutdown = (reason: string): void => {
     logger.info(reason);
     service.stop();
@@ -84,12 +93,14 @@ async function run(): Promise<number> {
     tokenFile: TOKEN_FILE,
     onStopRequested: () => shutdown('Stopping on request'),
     notifier: windowsNotifier(logger, fileURLToPath(new URL('../ui/icon.png', import.meta.url))),
+    recordDone,
     openWindow: openUrl,
     audio: { readSessions: readAudioSessions, processInfo },
     screens: win32Screens,
     backups: true,
     gymSync: true,
     fitbitSync: true,
+    orders: true,
   });
   for (const signal of ['SIGINT', 'SIGTERM', 'SIGBREAK', 'SIGHUP'] as const) {
     process.on(signal, () => shutdown(`Received ${signal}`));
@@ -236,6 +247,15 @@ function purge(args: string[]): number {
   return 0;
 }
 
+/** Run by a reminder's Done button (reminderDone.ts), not by hand. */
+async function reminderDone(key = ''): Promise<number> {
+  const { openJournal } = await import('./cliShared.ts');
+  const journal = openJournal();
+  const known = journal.markReminderDone(key, Date.now());
+  journal.close();
+  return known ? 0 : 1;
+}
+
 async function gymSync(args: string[]): Promise<number> {
   const { GYM_SYNC_FILE, loadGymTarget, pushToGym } = await import('./gymSync.ts');
   const target = loadGymTarget(dataDir());
@@ -245,10 +265,10 @@ async function gymSync(args: string[]): Promise<number> {
   }
   // The sync writes straight to the database, so bring it up to the newest schema first.
   openStore().close();
-  const r = await pushToGym(join(dataDir(), 'data.db'), target, { replacePlan: args.includes('--replace-plan') });
+  const r = await pushToGym(join(dataDir(), 'data.db'), target, { replacePlan: args.includes('--replace-plan'), full: args.includes('--full') });
   console.log(`From the phone: ${r.pulled} workout(s) saved${r.removed ? `, ${r.removed} removed` : ''}`);
   console.log(r.planPushed ? 'Plan: sent, as "Main plan"' : 'Plan: left as it is (the phone owns plans; --replace-plan overwrites them)');
-  console.log(`Workouts: ${r.workouts} on the PC, ${r.added} added, ${r.updated} changed`);
+  console.log(`Workouts: ${r.workouts} sent, ${r.added} added, ${r.updated} changed`);
   return 0;
 }
 
@@ -268,6 +288,8 @@ async function main(): Promise<number> {
       return backup();
     case 'token':
       return token();
+    case 'reminder-done':
+      return reminderDone(args[0]);
     case 'gym-sync':
       return gymSync(args);
     case 'fitbit':

@@ -264,7 +264,7 @@ export function strengthScreen(r: StrengthResult, ctx: StrengthCtx): HTMLElement
         'section',
         { class: 'card hero' },
         h('span', { class: 'tile-label' }, 'Strength score'),
-        h('div', { class: 'hero-row' }, h('strong', { class: 'hero-num' }, s.overall ?? '—'), h('div', { class: 'hero-side' }, h('span', { class: `badge${s.overallLevel ? ' accent' : ''}` }, s.overallLevel ?? (s.overall === null ? 'No recent lifts' : 'Below beginner')), change !== null ? h('span', { class: `small ${change > 0 ? 'good-ink' : change < 0 ? 'danger-ink' : 'muted'}` }, `${change > 0 ? '▲ +' : change < 0 ? '▼ −' : ''}${Math.abs(change)} in 4 weeks`) : null)),
+        h('div', { class: 'hero-row' }, h('strong', { class: 'hero-num' }, s.overall ?? '—'), h('div', { class: 'hero-side' }, h('span', { class: `badge${s.overallLevel ? ' accent' : ''}` }, s.overallLevel ?? (s.overall === null ? (scored.length ? 'Individual levels only' : 'No recent lifts') : 'Below beginner')), change !== null ? h('span', { class: `small ${change > 0 ? 'good-ink' : change < 0 ? 'danger-ink' : 'muted'}` }, `${change > 0 ? '▲ +' : change < 0 ? '▼ −' : ''}${Math.abs(change)} in 4 weeks`) : null)),
         overallAt && s.overall !== null
           ? h(
               'div',
@@ -302,7 +302,8 @@ export function strengthScreen(r: StrengthResult, ctx: StrengthCtx): HTMLElement
         { class: 'card' },
         h('strong', null, 'Standards'),
         standards,
-        h('p', { class: 'muted small' }, 'Approximate bodyweight ratios for each group’s reference lift. Dumbbell, cable and machine lifts are converted to that lift, conservatively. Sets over 15 reps don’t count.'),
+        h('p', { class: 'muted small' }, 'Scores use bodyweight benchmarks and sets of up to 15 reps. Machine loads are approximate. For standing single-leg machine calf raises, we double the logged load to estimate a two-leg lift.'),
+        h('p', { class: 'muted small' }, 'Tibialis levels use an estimated scale based on the weight lifted by one foot. All scored muscles count toward comparisons. The overall score still uses the original eight groups.'),
         s.uncounted.length
           ? h('details', { class: 'uncounted' }, h('summary', { class: 'muted small' }, `${s.uncounted.length} logged ${s.uncounted.length === 1 ? 'lift counts' : 'lifts count'} toward no group`), h('p', { class: 'muted small', dir: 'auto' }, s.uncounted.join(' · ')))
           : null,

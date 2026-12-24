@@ -5,6 +5,8 @@ import { HttpError, readJson, send } from './api.ts';
 import { parseLocalDate } from './dates.ts';
 import type { Journal, ProjectChange, SubtaskChange } from './journal.ts';
 import type { ProjectStatus } from './projects.ts';
+import { daysBetween } from './projects.ts';
+import type { PaceBudget } from './targetPace.ts';
 
 type Body = Record<string, unknown>;
 
@@ -28,6 +30,20 @@ function clearable<T>(value: unknown, read: (v: unknown) => T): T | null | undef
 function count(value: unknown, name: string, { min = 1, max = 1_000_000 } = {}): number {
   if (typeof value !== 'number' || !Number.isInteger(value) || value < min || value > max) throw new HttpError(400, `${name} must be a whole number from ${min}`);
   return value;
+}
+
+function paceBudget(value: unknown): PaceBudget | undefined {
+  if (value === undefined) return undefined;
+  if (!value || typeof value !== 'object' || Array.isArray(value)) throw new HttpError(400, 'Choose a time budget');
+  const { from, until, dailyMinutes, minutesPerUnit } = value as Body;
+  const clock = /^([01]\d|2[0-3]):[0-5]\d$/;
+  if (typeof from !== 'string' || typeof until !== 'string' || !clock.test(from) || !clock.test(until) || from >= until) {
+    throw new HttpError(400, 'Choose a start and a later end time on the same day.');
+  }
+  if (typeof minutesPerUnit !== 'number' || minutesPerUnit < 0.1 || minutesPerUnit > 1440 || !Number.isInteger(minutesPerUnit * 10)) {
+    throw new HttpError(400, 'Use 0.1 to 1440 minutes per unit, with at most one decimal place.');
+  }
+  return { from, until, dailyMinutes: count(dailyMinutes, 'Daily minutes', { max: 1440 }), minutesPerUnit };
 }
 
 function color(value: unknown): string {
@@ -84,13 +100,16 @@ export async function projectRoutes(
   today: string,
   /** Active PC time per project id on a day, from each project's match words. */
   pcTime: (day: string) => Map<number, number> = () => new Map(),
+  now: () => number = Date.now,
 ): Promise<boolean> {
   let m: RegExpExecArray | null;
   const on = url.searchParams.get('date') ?? today;
   if (parseLocalDate(on) === null) throw new HttpError(400, 'date must look like 2026-11-05');
   const neglect = journal.neglectAfterDays();
   let time: Map<number, number> | null = null;
-  const withTime = <T extends { id: number }>(view: T) => ({ ...view, pcMs: (time ??= pcTime(on)).get(view.id) ?? 0 });
+  const withTime = <T extends { id: number }>(view: T) => ({
+    ...view, pcMs: (time ??= pcTime(on)).get(view.id) ?? 0, taskLinks: journal.targetTasks(view.id, on),
+  });
   const overview = (id: number) => {
     const view = journal.projectOverview(id, on, neglect);
     if (!view) throw new HttpError(404, 'no such project');
@@ -203,6 +222,18 @@ export async function projectRoutes(
     }
   }
 
+  if ((m = /^\/subtasks\/(\d+)\/task$/.exec(route)) && method === 'POST') {
+    const body = ((await readJson(request)) ?? {}) as Body;
+    const date = day(body['day']);
+    if (date < today) throw new HttpError(400, 'Choose a target for today or a future day');
+    if (date > today && body['target'] == null) throw new HttpError(400, 'Plan a target for that date first');
+    const note = clearable(body['resumeNote'], (value) => text(value, 'First step', 240));
+    const result = journal.createTargetTask(Number(m[1]), date, text(body['text'], 'Task', 300), note ?? null, body);
+    if (!result) throw new HttpError(409, 'This target changed or is no longer open. Refresh the project before adding a task.');
+    send(response, result.created ? 201 : 200, result);
+    return true;
+  }
+
   // Progress on a measured sub-task: PUT sets the day's amount, POST adds to it.
   if ((m = /^\/subtasks\/(\d+)\/progress$/.exec(route)) && (method === 'PUT' || method === 'POST')) {
     const id = Number(m[1]);
@@ -215,6 +246,25 @@ export async function projectRoutes(
     const updated = method === 'PUT' ? journal.setProgress(id, when, amount) : journal.addProgress(id, when, amount);
     if (!updated) throw new HttpError(400, "That would take it below zero");
     send(response, 200, overview(current.projectId));
+    return true;
+  }
+
+  if ((m = /^\/subtasks\/(\d+)\/pace$/.exec(route)) && (method === 'POST' || method === 'PUT')) {
+    const body = (await readJson(request) ?? {}) as Body;
+    const through = day(body['through']);
+    const selected = body['days'];
+    if (through < today || daysBetween(today, through) > 365 || !Array.isArray(selected) || !selected.length || selected.length > 366) {
+      throw new HttpError(400, 'Choose at least one day within the next year');
+    }
+    const dates = selected.map(day);
+    if (new Set(dates).size !== dates.length || dates.some((d) => d < today || d > through)) {
+      throw new HttpError(400, 'Choose separate dates from today through the end date');
+    }
+    const expected = method === 'PUT' ? text(body['version'], 'Preview version', 64) : undefined;
+    const result = journal.pacePlan(Number(m[1]), today, through, dates, expected, paceBudget(body['budget']), now());
+    if (!result) throw new HttpError(409, 'Choose an unfinished sub-task with a numeric total');
+    if (expected && !result.applied) throw new HttpError(409, 'Availability, progress or the plan changed. Preview again before saving.');
+    send(response, 200, result);
     return true;
   }
 

@@ -668,10 +668,20 @@ export async function syncGoogleHealth(dbFile: string, dir: string, options: { d
     const earliest = addDays(today, -(Math.min(options.days ?? MAX_DAYS, MAX_DAYS) - 1));
     const synced = readSetting(db, SYNCED_KEY);
     const from = options.days === undefined && typeof synced === 'string' && addDays(synced, -1) > earliest ? addDays(synced, -1) : earliest;
-    const api = new GoogleHealth(dir, client, token, options.fetch ?? fetch);
+    const fetchImpl: Fetch = options.fetch ?? fetch;
+    let offline = false;
+    const api = new GoogleHealth(dir, client, token, async (url, init) => {
+      try {
+        return await fetchImpl(url, init);
+      } catch (error) {
+        offline = true;
+        throw error;
+      }
+    });
     try {
       const result = await syncRange(api, db, from, today, now);
-      writeSetting(db, SYNCED_KEY, today);
+      // Days missed because the network was down are read again next time, not counted as synced.
+      if (!offline) writeSetting(db, SYNCED_KEY, today);
       writeSetting(db, STATUS_KEY, { at: now, ok: result.problems.length === 0, message: result.problems.length ? result.problems.join('; ') : summary(result) } satisfies SyncStatus);
       return result;
     } catch (error) {

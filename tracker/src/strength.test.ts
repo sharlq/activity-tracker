@@ -20,7 +20,7 @@ describe('strength score', () => {
     assert.equal(levelOf(600), 'Elite');
   });
 
-  it('knows the lifts, and leaves isolation work out', () => {
+  it('matches supported lifts to their strength groups', () => {
     assert.equal(liftRule('Barbell Bench Press')?.group, 'chest');
     assert.equal(liftRule('dumbbell bench press')?.load, 'double');
     assert.equal(liftRule('Pull-Up')?.load, 'bodyweight');
@@ -28,9 +28,86 @@ describe('strength score', () => {
     assert.deepEqual(liftRules('Barbell Deadlift').map((r) => r.group), ['glutes', 'hamstrings']);
     assert.deepEqual(liftRules('Smith Machine Hip Thrust').map((r) => r.group), ['glutes']);
     assert.deepEqual(liftRules('Machine Seated Leg Curl').map((r) => r.group), ['hamstrings']);
-    assert.equal(liftRule('Barbell Reverse Curl'), null);
+    assert.deepEqual(liftRules('Barbell Reverse Curl').map((r) => r.group), ['forearms']);
     assert.equal(liftRule('Cable Single Arm Lateral Raise'), null);
     assert.equal(liftRule('Squat Jump'), null);
+  });
+
+  it('uses the benchmark and target weight of the actual exercise', () => {
+    // At 80 kg bodyweight, each of these 10-rep sets is Intermediate.
+    const cases: [string, string, number, number][] = [
+      ['calves', 'Machine Standing Calf Raise', 105, 165],
+      ['calves', 'Machine Standing Single-Leg Calf Raise', 52.5, 82.5],
+      ['calves', 'Machine Seated Single-Leg Calf Raise', 45, 90],
+      ['calves', 'Single‑leg Seated Calf Raises', 45, 90],
+      ['calves', 'Seated Calf Raise', 75, 105],
+      ['calves', 'Dumbbell Single-Leg Calf Raise', 27, 45],
+      ['forearms', 'Barbell Reverse Curl', 30, 45],
+      ['forearms', 'Barbell Wrist Curl', 33, 57],
+      ['forearms', 'Barbell Reverse Wrist Curl', 30, 60],
+      ['forearms', 'Dumbbell Wrist Curl', 21, 33],
+      ['forearms', 'Dumbbell Reverse Wrist Curl', 12, 21],
+      ['abs', 'Machine Seated Crunch', 60, 90],
+      ['abs', 'Machine Seated Crunch (Arm Pad Version)', 60, 90],
+      ['abs', 'Kneeling Cable Crunch', 45, 75],
+    ];
+    for (const [group, exercise, weight, target] of cases) {
+      const s = strengthScores([set(exercise, weight, 10)], bw, '2026-11-17');
+      const active = s.groups.filter((g) => g.score !== null);
+      assert.deepEqual(active.map((g) => [g.id, g.score, g.next?.weight]), [[group, 300, target]], exercise);
+      assert.equal(s.overall, null);
+    }
+  });
+
+  it('compares different implements by level and uses the selected standards', () => {
+    const lifts = [set('Barbell Reverse Curl', 18, 10), set('DB Reverse Wrist Curl', 9, 10)];
+    const g = strengthScores(lifts, bw, '2026-11-17', 'women').groups.find((g) => g.id === 'forearms')!;
+    assert.equal(g.best?.exercise, 'DB Reverse Wrist Curl');
+    assert.equal(g.score, 300);
+    assert.equal(g.best?.equivalent, 28);
+    assert.equal(g.next?.weight, 18);
+    assert.equal(g.milestone?.weight, 11.5);
+  });
+
+  it('includes the new scores in trends and comparisons while preserving the composites', () => {
+    const base = [set('Bench Press', 60, 10), set('Squat', 90, 10)];
+    const sets = [...base, set('Reverse Curl', 18, 10), set('Cable Crunch', 45, 10), set('Standing Calf Raise', 105, 10)];
+    const before = strengthScores(base, bw, '2026-11-17');
+    const after = strengthScores(sets, bw, '2026-11-17');
+    for (const k of ['overall', 'upper', 'lower'] as const) assert.equal(after[k], before[k]);
+    assert.equal(strengthBalance(after).lagging[0]?.id, 'forearms');
+    const trend = strengthTrend(sets, bw, '2026-11-17').at(-1)!.groups;
+    assert.deepEqual([trend.calves, trend.forearms, trend.abs], [300, 200, 300]);
+  });
+
+  it('scores the planned tibialis raise per foot and keeps it separate from calves and overall', () => {
+    const sets = [set('Seated Kettlebell Tibialis Raise', 8, 12)];
+    for (const standards of ['men', 'women'] as const) {
+      const s = strengthScores(sets, bw, '2026-11-17', standards);
+      const active = s.groups.filter((g) => g.score !== null);
+      assert.deepEqual(active.map((g) => g.id), ['tibialis']);
+      const tib = active[0]!;
+      assert.equal(tib.best?.e1rm, 11.2);
+      assert.equal(tib.score, 300);
+      assert.equal(tib.confidence, 'medium');
+      assert.equal(tib.milestone?.weight, 10);
+      assert.deepEqual(tib.next, { level: 'Advanced', score: 400, weight: 16, reps: 12 });
+      assert.equal(s.lower, null);
+      assert.equal(s.overall, null);
+      assert.deepEqual(s.uncounted, []);
+      assert.equal(strengthTrend(sets, bw, s.day, standards).at(-1)?.groups.tibialis, 300);
+    }
+    for (const name of ['Tibialis Raise', 'Seated KB Tib Raises', 'Single-Leg Dumbbell Tibialis Anterior Raise']) {
+      assert.deepEqual(liftRules(name).map((r) => r.group), ['tibialis']);
+    }
+  });
+
+  it('does not score bodyweight, timed, unrelated or excluded sets as weighted lifts', () => {
+    const sets = [set('Plank', 30, 1), set('Dead Hang', 25, 10), set('Tibialis Raise', null, 10),
+      set('Wall Tibialis Raise', 20, 10), set('Tib Bar Raise', 20, 10), set('Tibialis Raise', 8, 16),
+      set('Crunch', 20, 10), set('Machine Seated Crunch', 40, 16), set('Wrist Curl', 0, 10),
+      set('Calf Raise', null, 12), set('Calf Raise', 80, 10, '2026-11-10', 'outlier')];
+    assert.ok(strengthScores(sets, bw, '2026-11-17').groups.every((g) => g.score === null));
   });
 
   it('scores a group by its best lift as the reference lift', () => {
@@ -200,7 +277,7 @@ describe('body figure', () => {
     assert.doesNotMatch(svg, /<&>/);
   });
 
-  it('writes each score on its muscle, once, as something a keyboard can reach', async () => {
+  it('exposes one keyboard target per scored muscle across wide and compact layouts', async () => {
     const { bodyFigureSvg } = await import('./bodyFigure.ts');
     const svg = bodyFigureSvg([
       { id: 'chest', name: 'Chest', score: 368, level: 'Intermediate' },
@@ -208,8 +285,27 @@ describe('body figure', () => {
       { id: 'back', name: 'Back', score: null, level: null },
     ]);
     assert.equal(svg.match(/class="bf-num"/g)?.length, 2);
+    assert.equal(svg.match(/class="bf-callout"/g)?.length, 2);
+    assert.equal(svg.match(/class="bf-leader"/g)?.length, 2);
+    assert.match(svg, /class="bf-name" data-group="quads"[^>]*>Quads<\/text>/);
     assert.match(svg, /<text class="bf-num" data-group="chest" tabindex="0" role="button" aria-label="Chest: 368 · Intermediate"[^>]*>368<\/text>/);
     assert.doesNotMatch(svg, /data-group="back" tabindex/);
+  });
+
+  it('shows paired muscle regions in both modes without extra score buttons for mirrored shapes', async () => {
+    const { bodyFigureSvg } = await import('./bodyFigure.ts');
+    const ids = ['chest', 'shoulders', 'biceps', 'quads', 'back', 'triceps', 'glutes', 'hamstrings', 'calves', 'forearms', 'abs', 'tibialis'] as const;
+    const list = ids.map((id, i) => ({ id, name: id, score: 320 + i, level: 'Intermediate' }));
+    for (const mode of ['level', 'relative'] as const) {
+      const svg = bodyFigureSvg(list, mode);
+      assert.equal(svg.match(/tabindex="0"/g)?.length, ids.length);
+      for (const id of ids) {
+        const regions = svg.match(new RegExp(`<path class="bf-m [^"]+" data-group="${id}"`, 'g')) ?? [];
+        assert.ok(regions.length >= 2 && regions.length % 2 === 0);
+        assert.equal(svg.match(new RegExp(`class="bf-num" data-group="${id}"`, 'g'))?.length, 1);
+      }
+    }
+    assert.doesNotMatch(bodyFigureSvg([]), /class="bf-(num|callout)"/);
   });
 
   it('shades against your average when asked', async () => {

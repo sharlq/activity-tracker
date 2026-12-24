@@ -9,15 +9,16 @@
 // registered app) or are handled by Windows itself (snooze and dismiss).
 import { execFile } from 'node:child_process';
 import { existsSync } from 'node:fs';
+import { reminderIcon } from '../ui/reminder.js';
 import type { Logger } from './logger.ts';
 
 export const APP_ID = 'Raqib.ActivityTracker';
 export const APP_NAME = 'رقيب';
 
 export type ToastAction =
-  | { kind: 'open'; label: string; url: string }
+  | { kind: 'open'; label: string; url: string; success?: boolean }
   | { kind: 'snooze'; label?: string }
-  | { kind: 'dismiss'; label?: string };
+  | { kind: 'dismiss'; label?: string; success?: boolean };
 
 export interface Toast {
   title: string;
@@ -42,27 +43,34 @@ function snoozeLabel(minutes: number): string {
 export function toastXml(toast: Toast): string {
   const launch = toast.url ? ` activationType="protocol" launch="${xmlEscape(toast.url)}"` : '';
   const scenario = toast.reminder ? ' scenario="reminder"' : '';
-  const texts = [toast.title, ...toast.lines].map((line) => `<text>${xmlEscape(line)}</text>`).join('');
+  const texts = [toast.title, ...toast.lines].map((line, index) => {
+    const wrap = toast.reminder && index === 0 ? ' hint-maxLines="2"' : '';
+    return `<text${wrap}>${xmlEscape(line)}</text>`;
+  }).join('');
+  const badge = toast.reminder ? new URL(`../ui/${reminderIcon(toast.title)}.png`, import.meta.url) : null;
+  const image = badge && existsSync(badge) ? `<image placement="appLogoOverride" hint-crop="circle" src="${xmlEscape(badge.href)}"/>` : '';
 
   const parts: string[] = [];
   const actions = toast.actions ?? [];
+  const styles = actions.some((a) => a.kind !== 'snooze' && a.success) ? ' useButtonStyle="true"' : '';
   if (actions.some((a) => a.kind === 'snooze')) {
     const minutes = toast.snoozeMinutes ?? [5, 10, 30, 60];
     const options = minutes.map((m) => `<selection id="${m}" content="${xmlEscape(snoozeLabel(m))}"/>`).join('');
     parts.push(`<input id="snoozeTime" type="selection" defaultInput="${minutes[1] ?? minutes[0] ?? 10}">${options}</input>`);
   }
   for (const action of actions) {
+    const style = action.kind !== 'snooze' && action.success ? ' hint-buttonStyle="Success"' : '';
     if (action.kind === 'open') {
-      parts.push(`<action activationType="protocol" arguments="${xmlEscape(action.url)}" content="${xmlEscape(action.label)}"/>`);
+      parts.push(`<action activationType="protocol" arguments="${xmlEscape(action.url)}" content="${xmlEscape(action.label)}"${style}/>`);
     } else if (action.kind === 'snooze') {
       parts.push(`<action activationType="system" arguments="snooze" hint-inputId="snoozeTime" content="${xmlEscape(action.label ?? '')}"/>`);
     } else {
-      parts.push(`<action activationType="system" arguments="dismiss" content="${xmlEscape(action.label ?? '')}"/>`);
+      parts.push(`<action activationType="system" arguments="dismiss" content="${xmlEscape(action.label ?? '')}"${style}/>`);
     }
   }
   const actionsXml = parts.length > 0 ? `<actions>${parts.join('')}</actions>` : '';
   const audio = `<audio src="ms-winsoundevent:Notification.${toast.reminder ? 'Reminder' : 'Default'}"/>`;
-  return `<toast${launch}${scenario}><visual><binding template="ToastGeneric">${texts}</binding></visual>${actionsXml}${audio}</toast>`;
+  return `<toast${launch}${scenario}${styles}><visual><binding template="ToastGeneric">${texts}${image}</binding></visual>${actionsXml}${audio}</toast>`;
 }
 
 /** The PowerShell that shows one toast. The XML goes in a single-quoted here-string, so nothing in it is expanded. */

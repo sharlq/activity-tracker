@@ -16,7 +16,7 @@ Run them as `node tracker/dist/main.js <command>` from that folder (the same as 
 | The day: summary, PC timeline, sound playing, gaps still to log, entries (with ids), tasks (with ids) | `day [today\|yesterday\|YYYY-MM-DD]` (add `--json` for every figure) |
 | Log what they did | `log 07:15-09:00 "Breakfast and coffee" --category meal [--date YYYY-MM-DD]` |
 | Remove an entry | `unlog <id>` |
-| Tasks | `tasks [date]`, `task add "text" [--date D]`, `task done <id>`, `task undo <id>`, `task rm <id>` |
+| Tasks | `tasks [date]`, `task add "text" [--date D]`, `task done <id>` (a task linked to a project also needs `--amount N`, how much it added, 0 for none: ask the user, don't guess), `task undo <id>`, `task rm <id>` |
 | Mood and energy (1 low to 5 great), morning or evening | `checkin morning\|evening --mood 4 --energy 3 [--note "..."] [--date D]` |
 | Goals: up to three bigger aims a day | `goals [date]`, `goal add "text" [--date D]`, `goal met\|partly\|missed\|clear <id>`, `goal rm <id>` |
 | The day's plan: time blocks, each held up against what happened (kept, partly, missed) | `plan [date]`, `plan add 09:00-11:00 "Study AWS" --category study [--date tomorrow]`, `plan rm <id>`, `plan copy [from] [--to D]` (same clock times; default yesterday to today) |
@@ -24,7 +24,7 @@ Run them as `node tracker/dist/main.js <command>` from that folder (the same as 
 | The week's aims (from an applied proposal) | `aims [date]`, `aim met\|partly\|missed\|clear\|rm <id>` |
 | Sleep: the night the user woke from that day | `sleep [date]` (logged, or estimated from the PC; log it as an entry with `--category sleep` to confirm) |
 | The week (Monday to Sunday): weekly review | `week [date] [--json]` |
-| Reminders | `reminders`, `remind add "text" --every 1h [--from 09:00 --until 22:00] [--days mon,tue\|weekdays]`, `remind add "text" --at 09:00,21:00`, `remind on\|off\|rm <id>` |
+| Reminders | `reminders [date]` (also whether and when Done was pressed on each that day; no line means nothing was recorded), `remind add "text" --every 1h [--from 09:00 --until 22:00] [--days mon,tue\|weekdays]`, `remind add "text" --at 09:00,21:00`, `remind on\|off\|rm <id>` |
 | Projects: list with progress, today's answer per project, neglect warnings | `projects [--all] [--date D] [--json]` |
 | One project: sub-tasks (with ids), pace to the due date, projected finish, the plan day by day, ahead/behind | `project show <id> [--json]` |
 | Make or change a project | `project add "name" [--due D]`, `project rename <id> "name"`, `project due <id> D\|none`, `project pause\|resume\|done\|rm <id>` |
